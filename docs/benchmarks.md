@@ -12,12 +12,17 @@ uv run --no-project python -IB scripts/bench_frontend.py build-win/gpucc-before.
 
 Each process compiles C, C++ and CUDA in sequence, with independent flags.
 The script checks every output byte, including the warm-up round. To test
-Strata GR, add `--engine C:/path/to/Strata/engine`. To include a directive
+Strata GR, add `--engine C:/path/to/Strata/engine`. Add `--split-trace`
+with that directory to compile the split engine's count and trace kernels
+from their original translation unit as a separate strict PTX job.
+To include a directive
 at each possible chunk alignment, run the `gpu_sequence` CTest first and
 add `--directives build-win/seq_directives.c`.
 
 The VFS DFA measurement covers the prefix scans, directive index and
-associated allocations. It is part of Pass 0. The warm round is the
+associated allocations. It is part of Pass 0. The PP column covers the
+whole GPU preprocessing stage, including Pass 0, macro expansion and
+gathering. The warm round is the
 median sum of per-job wall times after discarding the first round.
 Whole-process time includes startup, warm-up, tracing and shutdown.
 Use an idle machine and repeat in both orders to compare build latency.

@@ -9879,10 +9879,10 @@ __device__ __noinline__ uint32_t pp_vfs_split_small_scan(
     const char* data, const uint32_t* d_hbloom,
     uint32_t gs, uint32_t len, uint32_t line0, uint32_t norm_tgt,
     bool known_heavy, bool init_heavy,
-    bool emit, VfsSubChunk* out, uint32_t out_base)
+    uint32_t capacity, VfsSubChunk* out, uint32_t out_base)
 {
     if (len <= 24u) {
-        if (emit) out[out_base] = {gs, len, line0, CHK_NORMAL | ((known_heavy && init_heavy) ? CHK_HEAVY : 0u)};
+        if (capacity) out[out_base] = {gs, len, line0, CHK_NORMAL | ((known_heavy && init_heavy) ? CHK_HEAVY : 0u)};
         return 1u;
     }
     const char* s = data + gs;
@@ -9915,12 +9915,12 @@ __device__ __noinline__ uint32_t pp_vfs_split_small_scan(
             p++;
         }
         if (!saw_heavy) {
-            if (emit) out[out_base] = {gs, len, line0, CHK_NORMAL};
+            if (capacity) out[out_base] = {gs, len, line0, CHK_NORMAL};
             return 1u;
         }
     }
     if (known_heavy && !saw_heavy && len <= norm_tgt) {
-        if (emit) out[out_base] = {gs, len, line0, CHK_NORMAL};
+        if (capacity) out[out_base] = {gs, len, line0, CHK_NORMAL};
         return 1u;
     }
 
@@ -9938,7 +9938,7 @@ __device__ __noinline__ uint32_t pp_vfs_split_small_scan(
     auto emit_piece = [&](uint32_t piece_end) {
         uint32_t plen = piece_end - cur;
         if (plen == 0) return;
-        if (emit) out[out_base + cnt] = {gs + cur, plen, cur_line, CHK_NORMAL | (cur_has_heavy ? CHK_HEAVY : 0u)};
+        if (cnt < capacity) out[out_base + cnt] = {gs + cur, plen, cur_line, CHK_NORMAL | (cur_has_heavy ? CHK_HEAVY : 0u)};
         cnt++;
         cur_line += lines_since_cur;
         lines_since_cur = 0;
@@ -10290,6 +10290,11 @@ __device__ __forceinline__ uint32_t pp_vfs_giant_compute_splits(
     return s_total;
 }
 
+// A normal 4 KiB gap typically needs at most eight 512-byte pieces.
+// Keep counts exact for dense macro lists and replay those on overflow.
+static constexpr uint32_t PP_GAP_CACHE_PIECES = 8u;
+static constexpr uint32_t PP_GAP_CACHE_LIMIT = 65536u; // 8 MiB at 16 bytes per piece
+
 __global__ void k_vfs_presplit_small_count(
     GpuVfs vfs,
     const VfsDirEntry* __restrict__ d_dirs,
@@ -10301,7 +10306,8 @@ __global__ void k_vfs_presplit_small_count(
     uint32_t total_dirs, uint32_t num_gaps, uint32_t norm_tgt,
     uint32_t* __restrict__ d_gap_sub_cnt,
     uint32_t* __restrict__ d_giant_gids,
-    uint32_t* __restrict__ d_num_giants)
+    uint32_t* __restrict__ d_num_giants,
+    VfsSubChunk* __restrict__ cache)
 {
     uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= num_gaps) return;
@@ -10321,7 +10327,8 @@ __global__ void k_vfs_presplit_small_count(
         d_gap_sub_cnt[gid] = 1u;
         return;
     }
-    d_gap_sub_cnt[gid] = pp_vfs_split_small_scan(vfs.d_data, d_hbloom, gs, glen, line0, norm_tgt, known_h, is_h, false, nullptr, 0);
+    d_gap_sub_cnt[gid] = pp_vfs_split_small_scan(vfs.d_data, d_hbloom, gs, glen, line0, norm_tgt, known_h, is_h,
+        cache ? PP_GAP_CACHE_PIECES : 0u, cache, gid * PP_GAP_CACHE_PIECES);
 }
 
 __global__ void k_vfs_presplit_small_emit(
@@ -10334,7 +10341,8 @@ __global__ void k_vfs_presplit_small_emit(
     const uint32_t* __restrict__ d_hbloom,
     uint32_t total_dirs, uint32_t num_gaps, uint32_t norm_tgt,
     const uint32_t* __restrict__ d_gap_sub_off,
-    VfsSubChunk* __restrict__ d_subchunks)
+    VfsSubChunk* __restrict__ d_subchunks,
+    const VfsSubChunk* __restrict__ cache)
 {
     uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= num_gaps) return;
@@ -10354,7 +10362,14 @@ __global__ void k_vfs_presplit_small_emit(
         d_subchunks[out_base] = {gs, glen, line0, CHK_NORMAL};
         return;
     }
-    pp_vfs_split_small_scan(vfs.d_data, d_hbloom, gs, glen, line0, norm_tgt, known_h, is_h, true, d_subchunks, out_base);
+    uint32_t count = d_gap_sub_off[gid + 1] - out_base;
+    if (cache && count <= PP_GAP_CACHE_PIECES) {
+        for (uint32_t i = 0; i < count; ++i)
+            d_subchunks[out_base + i] = cache[gid * PP_GAP_CACHE_PIECES + i];
+        return;
+    }
+    pp_vfs_split_small_scan(vfs.d_data, d_hbloom, gs, glen, line0, norm_tgt, known_h, is_h,
+                            count, d_subchunks, out_base);
 }
 
 struct GiantTileDesc {
@@ -11563,7 +11578,7 @@ struct GpuPpCache {
     uint32_t tmpl_pp_len = 0;
     PpDevBuf vfs_scan, vfs_keys, vfs_owners;
     PpDevBuf dirs, fdir_s, fdir_e, fbase_nl, file_pure_guard, chunk_st, chunk_nl;
-    PpDevBuf gap_sub_cnt, gap_sub_off, vfs_subchunks;
+    PpDevBuf gap_sub_cnt, gap_sub_off, vfs_subchunks, gap_cache;
     PpDevBuf gtile_cnt, gtile_off, gtile_desc, gtile_scan, gtile_pbal, ggap_meta, gtile_ccnt, gtile_coff, gtile_cuts, gflat_cuts;
     PpDevBuf vmd_defs, vmd_params, vmd_text, vmd_nr_segs, global_bloom, undef_bloom, mut_bloom, heavy_bloom, heavy_bloom2, sheavy_bloom, predef_ids, if_bc;
     PpDevBuf tmpl_hash, tmpl_macros, tmpl_bloom, tmpl_once, tmpl_state, tmpl_pp_buf;
@@ -11609,7 +11624,7 @@ struct GpuPpCache {
         dirs.release(); fdir_s.release(); fdir_e.release(); fbase_nl.release(); file_pure_guard.release();
         vfs_scan.release(); vfs_keys.release(); vfs_owners.release();
         chunk_st.release(); chunk_nl.release();
-        gap_sub_cnt.release(); gap_sub_off.release(); vfs_subchunks.release();
+        gap_sub_cnt.release(); gap_sub_off.release(); vfs_subchunks.release(); gap_cache.release();
         gtile_cnt.release(); gtile_off.release(); gtile_desc.release(); gtile_scan.release();
         gtile_pbal.release(); ggap_meta.release(); gtile_ccnt.release(); gtile_coff.release();
         gtile_cuts.release(); gflat_cuts.release();
@@ -11790,8 +11805,11 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
         k_vfs_propagate_heavy_macros<<<mgrid, 256>>>(d_defs, C.num_vmd_defs, d_text, d_hbloom2, d_hbloom);
     }
     if (tr0) cudaEventRecord(p0c[0]);
+    // Small batches otherwise schedule only a handful of blocks. Give
+    // divergent scans independent warps while the grid is occupancy limited.
+    uint32_t gap_threads = total_dirs + vfs.num_files <= 128u * gpu_dev_info().sm_count ? 1u : 256u;
     if (total_dirs > 0) {
-        k_vfs_classify_gaps<<<(total_dirs + 255) / 256, 256>>>(
+        k_vfs_classify_gaps<<<(total_dirs + gap_threads - 1) / gap_threads, gap_threads>>>(
             vfs, d_dirs, d_owner_fid, d_fdir_s, total_dirs, d_gbloom, d_hbloom);
     }
     if (tr0) cudaEventRecord(p0c[1]);
@@ -11805,10 +11823,12 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
         uint32_t* d_ggid = C.giant_rids.ensure<uint32_t>(num_vfs_gaps + 1);
         CUDA_CHECK(cudaMemset(d_gcnt + num_vfs_gaps, 0, sizeof(uint32_t)));
         CUDA_CHECK(cudaMemset(d_cnts + 6, 0, sizeof(uint32_t)));
-        uint32_t ggrid = (num_vfs_gaps + 255u) / 256u;
-        k_vfs_presplit_small_count<<<ggrid, 256u>>>(
+        VfsSubChunk* gap_cache = num_vfs_gaps <= PP_GAP_CACHE_LIMIT
+            ? C.gap_cache.ensure<VfsSubChunk>(num_vfs_gaps * PP_GAP_CACHE_PIECES) : nullptr;
+        uint32_t ggrid = (num_vfs_gaps + gap_threads - 1u) / gap_threads;
+        k_vfs_presplit_small_count<<<ggrid, gap_threads>>>(
             vfs, d_dirs, d_owner_fid, d_fdir_s, d_fdir_e, d_fbase_nl, d_hbloom,
-            total_dirs, num_vfs_gaps, norm_tgt, d_gcnt, d_ggid, d_cnts + 6);
+            total_dirs, num_vfs_gaps, norm_tgt, d_gcnt, d_ggid, d_cnts + 6, gap_cache);
         uint32_t num_vfs_giants = 0;
         CUDA_CHECK(cudaMemcpy(&num_vfs_giants, d_cnts + 6, sizeof(uint32_t), cudaMemcpyDeviceToHost));
         if (tr0) cudaEventRecord(p0c[2]);
@@ -11869,9 +11889,9 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
         uint32_t total_vfs_sub = 0;
         CUDA_CHECK(cudaMemcpy(&total_vfs_sub, d_goff + num_vfs_gaps, sizeof(uint32_t), cudaMemcpyDeviceToHost));
         VfsSubChunk* d_vsub = C.vfs_subchunks.ensure<VfsSubChunk>(total_vfs_sub + 1);
-        k_vfs_presplit_small_emit<<<ggrid, 256u>>>(
+        k_vfs_presplit_small_emit<<<ggrid, gap_threads>>>(
             vfs, d_dirs, d_owner_fid, d_fdir_s, d_fdir_e, d_fbase_nl, d_hbloom,
-            total_dirs, num_vfs_gaps, norm_tgt, d_goff, d_vsub);
+            total_dirs, num_vfs_gaps, norm_tgt, d_goff, d_vsub, gap_cache);
         if (tr0) cudaEventRecord(p0c[4]);
         if (total_gtiles > 0) {
             k_vfs_giant_tile_emit<<<total_gtiles, 128u>>>(

@@ -40,9 +40,10 @@ def benchmark(binary, cases, rounds, folder):
 
     dfa = median_round(r"\[dfa=([\d.]+)")
     pass0 = median_round(r"Pass0=([\d.]+)")
+    pp = median_round(r"PP=([\d.]+)ms")
     wall = median_round(r"Wall_Total=([\d.]+)")
     print(f"{binary.name} VFS DFA stage={dfa:.2f}ms Pass0={pass0:.2f}ms "
-          f"warm round={wall:.2f}ms whole process={elapsed:.3f}s")
+          f"PP={pp:.2f}ms warm round={wall:.2f}ms whole process={elapsed:.3f}s")
     return outputs
 
 
@@ -51,9 +52,13 @@ def main():
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--engine", type=Path, help="Strata engine directory for GR CUDA input")
+    parser.add_argument("--split-trace", action="store_true",
+                        help="Include the split engine count and trace kernels with --engine")
     parser.add_argument("--directives", type=Path, help="seq_directives.c from gpu_sequence")
     parser.add_argument("--rounds", type=int, default=4, choices=range(1, 11))
     args = parser.parse_args()
+    if args.split_trace and not args.engine:
+        parser.error("--split-trace requires --engine")
     cases = [(["-c", "tests/win64_min.c"], "obj"), (["-c", "tests/cpp_ranges.cpp"], "obj")]
     if args.engine:
         engine = args.engine.resolve(strict=True)
@@ -61,6 +66,11 @@ def main():
                        str(engine / "src/kernels/cuda/native_gr_postops.cu")], "ptx"))
     else:
         cases.append((["--device-only", "tests/ptx_kernels.cu"], "ptx"))
+    if args.split_trace:
+        split = engine / "src/split/src"
+        cases.append((["--device-entry=k_route_count", "--device-entry=k_route_trace",
+                       "--fp-strict", f"-I{engine / 'include'}", f"-I{split}",
+                       str(split / "kernels.cu")], "ptx"))
     if args.directives:
         cases.append((["-c", str(args.directives.resolve(strict=True))], "obj"))
 

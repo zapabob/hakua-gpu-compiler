@@ -80,3 +80,26 @@ file(READ seq_excess.obj guard)
 if(NOT log MATCHES "too many predefined macro lines" OR NOT guard STREQUAL "preserve")
   message(FATAL_ERROR "predefinition overflow was not rejected before writing output")
 endif()
+
+# A long function-like macro is classified heavy. Every invocation ending
+# in a semicolon can split the gap, including the ninth piece and beyond.
+string(REPEAT " " 400 pad)
+set(gaps "#define HEAVY(x) ((x)${pad}+1)\n__global__ void gap_test(int* out) {\n")
+set(plain "__global__ void gap_test(int* out) {\n")
+foreach(n IN ITEMS 1 7 8 9 32)
+  string(APPEND gaps "#if 1\n")
+  foreach(i RANGE 1 ${n})
+    string(APPEND gaps "out[${i}]=HEAVY(${n});\n")
+    string(APPEND plain "out[${i}]=((${n})+1);\n")
+  endforeach()
+  string(APPEND gaps "#endif\n")
+endforeach()
+file(WRITE gap_macros.cu "${gaps}}\n")
+file(WRITE gap_plain.cu "${plain}}\n")
+# Force the bounded cache off without changing the generated tokens.
+string(REPEAT "#if 1\n#endif\n" 32800 gap_prefix)
+file(WRITE gap_large.cu "${gap_prefix}${gaps}}\n")
+run(0 "${compiler}" gap_macros.cu -o gap_macros.ptx --next gap_large.cu -o gap_large.ptx
+      --next gap_plain.cu -o gap_plain.ptx)
+run(0 "${CMAKE_COMMAND}" -E compare_files gap_large.ptx gap_plain.ptx)
+run(0 "${CMAKE_COMMAND}" -E compare_files gap_macros.ptx gap_plain.ptx)
