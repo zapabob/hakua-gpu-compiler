@@ -70,7 +70,7 @@ from the gpucc checkout with the Strata engine path in `$engine`:
 The GPU scans preprocessed tokens for explicit device definitions. It skips
 host function bodies, flattens namespace names and rejects duplicate function
 names. This mode does not validate host logic, implement C++ name lookup or
-resolve general template overloads. Do not combine it with `--emit-host`. Missing vendor
+resolve general template overloads. Missing vendor
 headers cannot supply declarations or macros through this mode.
 
 Supported kernel parameters additionally include signed `long long` scalars
@@ -102,6 +102,15 @@ Device expressions accept functional casts to `int`, `unsigned`, `float`
 and `double` and local declarations such as `const int i=int(x), j=i+1;`.
 
 ## Generated Driver API launches
+
+For a single mixed file, combine `--emit-host` with `--device-only` or
+`--device-entry=NAME`. This skips the source's host wrappers and generates
+direct invokers. For the README example, use
+`gpucc_generated::invoke_reverse_blocks(module, 4, 64, 0, stream, input, output)`
+after loading the module in a current CUDA context. Literal template
+specialisations such as `choose<4>` use `specialize_choose_4`. The header
+cannot link external device maths functions. Omit extraction options
+to translate supported host wrappers as well.
 
 ```powershell
 .\build-win\gpucc.exe --emit-host -arch=sm_86 tests\ptx_kernels.cu -o build-win\kernels.hpp
