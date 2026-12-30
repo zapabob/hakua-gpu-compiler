@@ -881,6 +881,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
     GpuPchContext local_pch_ctx;
     const GpuPchContext* active_pch = nullptr;
+    bool frontend_failed = false;
     double pch_build_ms = 0.0;
     if (enable_pch && !pch_plan.synth_fids.empty()) {
         if (daemon && (vfs_tier1_hit || have_tracking)) {
@@ -911,14 +912,14 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                     gpu_release_multi_pch(daemon->cached_pch);
                     daemon->cached_pch_valid = false;
                 }
-                gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, daemon->cached_pch, pch_build_ms);
+                frontend_failed = !gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, daemon->cached_pch, pch_build_ms);
                 daemon->cached_pch_sig_lo = cur_pch_sig_lo;
                 daemon->cached_pch_sig_hi = cur_pch_sig_hi;
                 daemon->cached_pch_valid  = (daemon->cached_pch.num_pchs > 0);
                 if (daemon->cached_pch_valid) active_pch = &daemon->cached_pch;
             }
         } else {
-            gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, local_pch_ctx, pch_build_ms);
+            frontend_failed = !gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, local_pch_ctx, pch_build_ms);
             if (local_pch_ctx.num_pchs > 0) active_pch = &local_pch_ctx;
         }
     }
@@ -931,7 +932,6 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
     std::thread writer_thr;
     bool writer_err = false;
-    bool frontend_failed = false;
     double async_wait_ms = 0.0;
 
     TuDesc* d_tus = nullptr;
@@ -942,7 +942,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     TokenStreamSoA& ts = daemon ? daemon->ts : local_ts;
 
     bool do_trace = (getenv("GPUCC_TRACE") != nullptr);
-    for (uint32_t w = 0; w < num_waves; w++) {
+    for (uint32_t w = 0; !frontend_failed && w < num_waves; w++) {
         auto tw_s0 = std::chrono::high_resolution_clock::now();
         uint32_t w_start = w * opt.batch_size;
         uint32_t w_count = (w_start + opt.batch_size <= total_tus) ? opt.batch_size : (total_tus - w_start);
@@ -964,8 +964,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         auto tw_s1 = std::chrono::high_resolution_clock::now();
 
         CompileProfile wp{};
-        gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id);
-        if (opt.cpp && !gpu_lower_cpp(ts,d_tus,w_count,wp)) {
+        if (!gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id) ||
+            (opt.cpp && !gpu_lower_cpp(ts,d_tus,w_count,wp))) {
             frontend_failed=true;
             break;
         }

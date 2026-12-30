@@ -101,6 +101,5 @@ bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfil
     CUDA_CHECK(cudaFree(parser));
     profile.gpu_decl_pass_ms+=std::chrono::duration<double,std::milli>(
         std::chrono::steady_clock::now()-start).count();
-    gpu_reindex_cpp(ts,tu,count,profile);
-    return true;
+    return gpu_reindex_cpp(ts,tu,count,profile);
 }

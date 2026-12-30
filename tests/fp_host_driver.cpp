@@ -53,6 +53,36 @@ int check(const U* special,void (*c)(F,F,F,F*),void (*cpp)(F,F,F,F*),
     std::printf("binary%zu C/C++ vs MSVC mismatch=%d/327680\n",8*sizeof(F),bad);
     return bad;
 }
+extern "C" void literals_c(float*,double*);
+extern "C" void literals_cpp(float*,double*);
+
+static int check_literals(void (*emit)(float*,double*),const char* language) {
+    constexpr uint32_t expected32[]={0x3f800000,0x3f800001,1,0x7f7fffff,0x3f800001,
+                                     0x3dcccccd,0x501502f9,0,1};
+    constexpr uint64_t expected64[]={1,0x0010000000000000ULL,0x7fefffffffffffffULL,
+        0x3ff0000000000000ULL,0x3ff0000000000001ULL,0x3ff0000000000002ULL,
+        0x3b5e392010175ee6ULL,0x4480f0cf064dd592ULL,0,1};
+    float f[sizeof(expected32)/sizeof(*expected32)];
+    double d[sizeof(expected64)/sizeof(*expected64)];
+    std::memset(f,0x55,sizeof(f));
+    std::memset(d,0x55,sizeof(d));
+    emit(f,d);
+    int errors=0;
+    auto compare=[&](auto& actual,auto& expected) {
+        for (size_t i=0;i<sizeof(actual)/sizeof(*actual);++i) {
+            if (std::memcmp(actual+i,expected+i,sizeof(*actual))) {
+                std::fprintf(stderr,"%s literal binary%zu[%zu] got %a\n",language,
+                             sizeof(*actual)*8,i,double(actual[i]));
+                ++errors;
+            }
+        }
+    };
+    compare(f,expected32);
+    compare(d,expected64);
+    std::printf("%s literal mismatch=%d/19\n",language,errors);
+    return errors;
+}
+
 int main() {
     // Nearest-even, exceptions masked, no flush-to-zero or denormals-are-zero.
     _mm_setcsr(0x1f80);
@@ -65,5 +95,7 @@ int main() {
         0xffefffffffffffffULL,0x7ff0000000000000ULL,0xfff0000000000000ULL,0x7ff8000000000001ULL};
     int bad=check(single,from_c,from_cpp,ref_c,ref_cpp);
     bad+=check(wide,from_c64,from_cpp64,ref_c64,ref_cpp64);
+    bad+=check_literals(literals_c,"C");
+    bad+=check_literals(literals_cpp,"C++");
     return bad!=0;
 }

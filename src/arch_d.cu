@@ -5015,7 +5015,7 @@ void gpu_arch_d_release_pool() {
     g_arch_d_pool.release_all();
 }
 
-void gpu_build_multi_pch(
+bool gpu_build_multi_pch(
     const GpuVfs& vfs,
     const std::vector<int32_t>& synth_pch_fids,
     uint32_t compile_flags,
@@ -5024,7 +5024,7 @@ void gpu_build_multi_pch(
 {
     out_ms = 0.0;
     uint32_t K = (uint32_t)synth_pch_fids.size();
-    if (K == 0) return;
+    if (K == 0) return true;
     auto t0 = std::chrono::high_resolution_clock::now();
 
     std::vector<TuDesc> h_ptus(K);
@@ -5038,7 +5038,11 @@ void gpu_build_multi_pch(
     CUDA_CHECK(cudaMemcpy(d_ptus, h_ptus.data(), sizeof(TuDesc) * K, cudaMemcpyHostToDevice));
 
     double fe_ms = 0.0;
-    gpu_run_frontend_pchs(vfs, d_ptus, K, out_pch.pch_ts, fe_ms);
+    if (!gpu_run_frontend_pchs(vfs, d_ptus, K, out_pch.pch_ts, fe_ms)) {
+        CUDA_CHECK(cudaFree(d_ptus));
+        gpu_release_multi_pch(out_pch);
+        return false;
+    }
 
     // Single-slab VRAM allocation for ALL K PCH TuEnvs (per-PCH token average + compact K>=8 sizing!)
     auto ta0 = std::chrono::high_resolution_clock::now();
@@ -5214,6 +5218,7 @@ void gpu_build_multi_pch(
                 K, out_ms, fe_ms, out_ms - fe_ms, out_pch.pch_ts.total_tokens, out_pch.pch_ts.src_size / 1048576.0, max_syms);
         fflush(stderr);
     }
+    return true;
 }
 
 void gpu_release_multi_pch(GpuPchContext& p) {

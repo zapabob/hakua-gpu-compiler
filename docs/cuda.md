@@ -138,10 +138,12 @@ runtime changes to rounding direction.
 
 ### Rounding CUDA constants
 
-With `--fp-strict`, the GPU parses decimal and hexadecimal literals as
-integer ratios and rounds directly to the selected format, ties to even.
-This also applies at the subnormal boundary. The default lexer outside
-this mode still uses floating-point intermediates.
+The GPU lexer rounds C, C++ and CUDA decimal and hexadecimal literals
+directly to the selected precision, ties to even. This also applies at
+the subnormal boundary. Short decimals with exactly representable operands
+use one rounded multiply or divide. Other inputs use integer arithmetic
+with a guard against losing trailing nonzero digits. Each token is
+classified independently, before per-function code generation.
 
 In our CUDA 13.5 build, NVCC evaluated `1.000000059604644775390626f`
 as binary32 `0x3f800000`. The exact value lies just above the midpoint,

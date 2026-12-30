@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-namespace gpucc_ptx {
+namespace gpucc_fp {
 // A binary64 rounding boundary has at most 54 bits times 5^1075,
 // fewer than 800 significant decimal digits. Beyond that only sticky
 // information matters. 104 limbs also cover 800 hexadecimal digits.
@@ -37,9 +37,57 @@ struct LiteralInteger {
     }
 };
 
+// Use one correctly rounded operation when both operands are exactly
+// representable. Longer significands and extreme exponents take the
+// integer path. Keeping that path out of line avoids its local arrays
+// for ordinary literals.
+__device__ inline bool short_decimal(const char* p,unsigned n,bool single,double& value) {
+    unsigned i=0;
+    uint64_t mantissa=0;
+    int exponent=0;
+    bool point=false,any=false;
+    const uint64_t limit=single?(1ULL<<24):(1ULL<<53);
+    for (;i<n;++i) {
+        char c=p[i];
+        if (c=='.' && !point) { point=true; continue; }
+        if (c=='e' || c=='E') break;
+        if (c<'0' || c>'9') return false;
+        any=true;
+        mantissa=mantissa*10+(c-'0');
+        if (mantissa>limit) return false;
+        if (point && --exponent < -22) return false;
+    }
+    if (!any) return false;
+    if (i<n) {
+        ++i;
+        bool negative=i<n && p[i]=='-';
+        if (i<n && (negative || p[i]=='+')) ++i;
+        if (i==n) return false;
+        int e=0;
+        for (;i<n;++i) {
+            if (p[i]<'0' || p[i]>'9' || e>44) return false;
+            e=10*e+(p[i]-'0');
+        }
+        exponent+=negative?-e:e;
+    }
+    // 5^10 fits in 24 bits and 5^22 fits in 53 bits.
+    int magnitude=exponent<0?-exponent:exponent;
+    if (magnitude>(single?10:22)) return false;
+    double scale=1;
+    for (int k=0;k<magnitude;++k) scale*=10;
+    if (single) {
+        float x=float(mantissa),y=float(scale);
+        value=exponent<0?__fdiv_rn(x,y):__fmul_rn(x,y);
+    } else {
+        double x=double(mantissa);
+        value=exponent<0?__ddiv_rn(x,scale):__dmul_rn(x,scale);
+    }
+    return true;
+}
+
 // Round a positive token directly to the destination format. Unary minus
 // is emitted separately, including when the magnitude rounds to zero.
-__device__ __noinline__ bool literal_bits(const char* p,unsigned n,bool single,uint64_t& result) {
+__device__ static __noinline__ bool literal_bits(const char* p,unsigned n,bool single,uint64_t& result) {
     if (single && n && (p[n-1]=='f' || p[n-1]=='F')) --n;
     bool hex=n>=2 && p[0]=='0' && (p[1]=='x' || p[1]=='X');
     unsigned i=hex?2:0;
@@ -107,4 +155,4 @@ __device__ __noinline__ bool literal_bits(const char* p,unsigned n,bool single,u
     result=(uint64_t(normal+bias-1)<<fraction)+q;
     return true;
 }
-} // namespace gpucc_ptx
+} // namespace gpucc_fp

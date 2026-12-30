@@ -63,6 +63,8 @@ For CUDA binary32 and binary64 arithmetic, `--fp-strict` requests round-to-neare
 
 ### Build Strata on Windows
 
+The [combined CMake hook](docs/strata.md#build-with-gpuir-as-well-as-gpucc) also builds the Rust GGUF inspection helper with GPUIR. CUDA compiles `scalar_bytes`, and LLVM compiles the remaining Rust functions. Strata Terminal uses this helper when explicitly enabled.
+
 The [Strata guide](docs/strata.md) explains how to use gpucc without editing the engine checkout. The CMake hook compiles the ten bundled Zstd decoder sources together. Three optional settings extend its scope.
 
 | CMake option | Work assigned to gpucc |
@@ -138,6 +140,8 @@ GPU 版 C++ と CUDA は一度に最大 96 ファイルを処理します。メ�
 CUDA の単精度・倍精度演算では、`--fp-strict` で最近接偶数丸めを指定し、非正規化数を保持して近似演算を拒否します。明示した `fmaf` と `fma` は丸めを 1 回だけ行います。定数は指定された精度へ直接丸めます。NVCC 13.5 で観測した挙動に合わせて単精度の十進定数を倍精度経由で丸めるには、`--fp-literals=nvcc` を併用します。[浮動小数点の検証範囲](docs/cuda.md#floating-point-verification)も参照してください。
 
 ### Windows で Strata をビルドする
+
+[GPUCC と GPUIR を併用する CMake 設定](docs/strata.md#build-with-gpuir-as-well-as-gpucc)では、GGUF を検査する Rust ヘルパーもビルドできます。GPUIR が CUDA 上で `scalar_bytes` をコンパイルし、残りの Rust 関数は LLVM が担当します。Strata Terminal で明示的に有効化すると、このヘルパーを使用します。
 
 [Strata 連携ガイド](docs/strata.md)の手順で、エンジンのソースを変更せずに導入できます。CMake の連携機能は同梱の Zstd デコーダーの C ソース 10 本をまとめてコンパイルします。以下の設定で GPU に任せる処理を追加できます。
 

@@ -157,14 +157,14 @@ void gpu_frontend_release_cache();
 void gpu_frontend_invalidate_pp_cache();
 
 // frontend.cu
-void gpu_run_frontend(
+bool gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     CompileProfile& prof,
     const int8_t* d_tu_pch_id = nullptr);
 
-void gpu_run_frontend_pchs(
+bool gpu_run_frontend_pchs(
     const GpuVfs& vfs,
     TuDesc* d_pch_tus, uint32_t num_pchs,
     TokenStreamSoA& pch_ts,
@@ -196,7 +196,7 @@ void gpu_run_backend_arch_b(
     CompiledObjResult& out);
 
 // arch_d.cu (Decoupled Multi-Kernel GPU IR Pipeline: Parse->3AC IR, GPU Opt+RegAlloc, Parallel x86 Lowering, Parallel ELF)
-void gpu_build_multi_pch(
+bool gpu_build_multi_pch(
     const GpuVfs& vfs,
     const std::vector<int32_t>& synth_pch_fids,
     uint32_t compile_flags,

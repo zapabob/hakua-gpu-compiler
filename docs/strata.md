@@ -157,3 +157,48 @@ fixtures does not establish reproducibility for arbitrary model inputs.
   without either project include flag.
 - The bundled STL and PTX subsets cannot yet compile the entire Strata
   engine on the GPU. No native compiler fallback runs inside gpucc.
+
+## Build with GPUIR as well as GPUCC
+
+For a new unified build, use the combined hook below with the engine
+and flags from the first example. This requires the local GPUIR Rust
+backend and native CUDA generator to be built, both cards available and
+a trusted, matching Strata checkout. The GPUIR runner checks its pinned
+helper tree and both SM variants. The integration then verifies the four
+crate files against the working tree and exercises Strata's native helper
+protocol. Use a local NVMe scratch directory without spaces.
+
+```powershell
+$both = (Resolve-Path scripts/StrataWithGPUIR.cmake).Path.Replace('\','/')
+cmake -S $engine -B build-win/dual @flags `
+  "-DCMAKE_PROJECT_strata_INCLUDE=$both" `
+  -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF `
+  -DSTRATA_UNIFIED_FAMILIES=ON -DSTRATA_GEOMETRY=flash_next -DSTRATA_PORTABLE=ON `
+  -DGPUCC_STRATA_S2=ON -DGPUCC_STRATA_NORM=ON -DGPUCC_STRATA_ENTRIES=ON `
+  -DGPUIR_ROOT=C:/Dev/GPUIR -DGPUIR_NVME_DIR=D:/GPUIR-temp -DGPUIR_SM=120
+cmake --build build-win/dual --target strata -j2
+$helper = Get-Content -Raw .\build-win\dual\gpuir-sm120\helper.json | ConvertFrom-Json
+$env:STRATA_NATIVE_HELPERS = 'gguf-preflight'
+$env:STRATA_NATIVE_HELPER_DIR = $helper.directory
+```
+
+The helper can be built separately with target `gpuir_strata_helper`.
+For an existing trusted GPUIR test run, pass `-DGPUIR_RUN=<run-directory>`
+instead of the root and scratch options. The run must contain the source,
+probe, architecture logs and tested executable. To stage it alongside
+an already configured GPUCC build without regenerating Ninja files, run
+
+```powershell
+uv run --no-project python -IB scripts/strata_gpuir.py --build $build --run $run --sm 120
+$helper = Get-Content -Raw "$build\gpuir-sm120\helper.json" | ConvertFrom-Json
+$env:STRATA_NATIVE_HELPERS = 'gguf-preflight'
+$env:STRATA_NATIVE_HELPER_DIR = $helper.directory
+```
+
+Read the manifest only after a successful build or staging step, then
+start Strata Terminal from that PowerShell session. The example sets
+`STRATA_NATIVE_HELPERS` to `gguf-preflight` and `STRATA_NATIVE_HELPER_DIR`
+to the verified folder in that session. No registry or global PATH changes
+are made. Both variants run on x86-64. GPUIR generates `scalar_bytes`,
+LLVM handles the remaining Rust code, and the Terminal calls this program
+during GGUF inspection. The helper is separate from the engine executable.

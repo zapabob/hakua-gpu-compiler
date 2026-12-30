@@ -3,7 +3,7 @@
 #include "gpu_lexer.cuh"
 #include "gpu_struct_index.cuh"
 
-void gpu_run_frontend(
+bool gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
@@ -15,14 +15,15 @@ void gpu_run_frontend(
     run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id);
     prof.total_pp_bytes = ts.src_size;
     if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
-    run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms);
+    if (!run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms)) return false;
     if (tr) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, ts.total_tokens); fflush(stderr); }
     run_gpu_structural_indexer(ts, d_tus, num_tus, prof.gpu_struct_idx_ms);
     prof.total_tokens = ts.total_tokens;
     if (tr) { fprintf(stderr, "[TRACE] Idx done (%.2fms)\n", prof.gpu_struct_idx_ms); fflush(stderr); }
+    return true;
 }
 
-void gpu_run_frontend_pchs(
+bool gpu_run_frontend_pchs(
     const GpuVfs& vfs,
     TuDesc* d_pch_tus, uint32_t num_pchs,
     TokenStreamSoA& pch_ts,
@@ -30,9 +31,10 @@ void gpu_run_frontend_pchs(
 {
     double m_pp = 0, m_dfa = 0, m_tok = 0, m_idx = 0;
     run_gpu_preprocessor(vfs, d_pch_tus, num_pchs, pch_ts, m_pp, true, nullptr);
-    run_gpu_data_parallel_lexer(pch_ts, d_pch_tus, num_pchs, m_dfa, m_tok);
+    if (!run_gpu_data_parallel_lexer(pch_ts, d_pch_tus, num_pchs, m_dfa, m_tok)) return false;
     run_gpu_structural_indexer(pch_ts, d_pch_tus, num_pchs, m_idx);
     out_ms = m_pp + m_dfa + m_tok + m_idx;
+    return true;
 }
 
 void gpu_pp_refresh_pch_states(
@@ -68,12 +70,13 @@ void gpu_frontend_release_cache() {
 
 // Lowered code contains no directives. Reuse the lexer and indexer without
 // expanding source macros a second time over compiler-generated names.
-void gpu_reindex_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfile& profile) {
+bool gpu_reindex_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfile& profile) {
     double dfa=0, tokens=0, index=0;
-    run_gpu_data_parallel_lexer(ts,tu,count,dfa,tokens);
+    if (!run_gpu_data_parallel_lexer(ts,tu,count,dfa,tokens)) return false;
     run_gpu_structural_indexer(ts,tu,count,index);
     profile.gpu_lex_dfa_ms+=dfa;
     profile.gpu_lex_tok_ms+=tokens;
     profile.gpu_struct_idx_ms+=index;
     profile.total_tokens=ts.total_tokens;
+    return true;
 }

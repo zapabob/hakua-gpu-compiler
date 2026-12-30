@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "gpu_literal.cuh"
 #include <cub/cub.cuh>
 
 // ============================================================
@@ -249,91 +250,26 @@ __device__ __forceinline__ TokKind classify_keyword_hash(uint64_t h, uint32_t le
 // ============================================================
 // Literal Parsers (device helpers used by parallel classifier)
 // ============================================================
-// Cold float literal parser (keeps k_lex_emit_chunks register-lean!)
+// The token ABI stores binary32 as an exactly widened binary64.
+constexpr uint16_t InvalidFloat=0x8000;
 __device__ __noinline__ void parse_float_token(
     const char* s, uint32_t len, bool is_hex, uint64_t& out_val, uint16_t& out_flags)
 {
-    uint16_t fl = 0;
-    uint32_t end = len;
-    if (end > 0 && (s[end-1] == 'f' || s[end-1] == 'F')) { fl |= TF_FLOAT32; end--; }
-    else if (end > 0 && (s[end-1] == 'l' || s[end-1] == 'L')) { fl |= TF_LDOUBLE; end--; }
-
-    double dv = 0.0;
-    if (is_hex) {
-        uint32_t i = 2;
-        double mant = 0.0;
-        while (i < end && is_xdigit_ch((unsigned char)s[i])) {
-            char c = s[i++];
-            int d = (c >= '0' && c <= '9') ? (c - '0') :
-                    (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
-            mant = mant * 16.0 + d;
-        }
-        if (i < end && s[i] == '.') {
-            i++;
-            double frac = 1.0 / 16.0;
-            while (i < end && is_xdigit_ch((unsigned char)s[i])) {
-                char c = s[i++];
-                int d = (c >= '0' && c <= '9') ? (c - '0') :
-                        (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
-                mant += d * frac;
-                frac /= 16.0;
-            }
-        }
-        int exp2 = 0;
-        if (i < end && (s[i] == 'p' || s[i] == 'P')) {
-            i++;
-            int sign = 1;
-            if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
-            while (i < end && is_digit_ch((unsigned char)s[i])) exp2 = exp2 * 10 + (s[i++] - '0');
-            exp2 *= sign;
-        }
-        dv = ldexp(mant, exp2);
-    } else {
-        uint32_t i = 0;
-        double mant = 0.0;
-        int exp10 = 0;
-        int sig_digits = 0;
-        while (i < end && is_digit_ch((unsigned char)s[i])) {
-            if (sig_digits < 19) {
-                mant = mant * 10.0 + (s[i] - '0');
-                if (mant > 0.0) sig_digits++;
-            } else {
-                exp10++;
-            }
-            i++;
-        }
-        if (i < end && s[i] == '.') {
-            i++;
-            while (i < end && is_digit_ch((unsigned char)s[i])) {
-                if (sig_digits < 19) {
-                    mant = mant * 10.0 + (s[i] - '0');
-                    if (mant > 0.0) sig_digits++;
-                    exp10--;
-                }
-                i++;
-            }
-        }
-        if (i < end && (s[i] == 'e' || s[i] == 'E')) {
-            i++;
-            int sign = 1;
-            if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
-            int e = 0;
-            while (i < end && is_digit_ch((unsigned char)s[i])) {
-                if (e < 10000) e = e * 10 + (s[i] - '0');
-                i++;
-            }
-            exp10 += sign * e;
-        }
-        if (exp10 != 0 && mant != 0.0) {
-            dv = mant * pow(10.0, (double)exp10);
-        } else {
-            dv = mant;
-        }
+    char suffix=s[len-1];
+    bool single=suffix=='f' || suffix=='F';
+    bool extended=suffix=='l' || suffix=='L';
+    out_flags=single?TF_FLOAT32:extended?TF_LDOUBLE:0;
+    double value;
+    if (!is_hex && gpucc_fp::short_decimal(s,len-single-extended,single,value)) {
+        out_val=__double_as_longlong(value);
+        return;
     }
-    uint64_t bits = 0;
-    memcpy(&bits, &dv, sizeof(double));
-    out_val = bits;
-    out_flags = fl;
+    uint64_t bits=0;
+    if (!gpucc_fp::literal_bits(s,len-extended,single,bits)) {
+        out_flags=InvalidFloat;
+        return;
+    }
+    out_val=single?uint64_t(__double_as_longlong(double(__uint_as_float(unsigned(bits))))):bits;
 }
 
 __device__ __forceinline__ void parse_number_token(
@@ -914,7 +850,7 @@ __global__ void k_lex_classify_tokens(
     const uint32_t* __restrict__ d_len,
     uint64_t* __restrict__ d_val,
     uint16_t* __restrict__ d_flags,
-    uint32_t total_tokens)
+    uint32_t total_tokens, uint32_t* first_invalid)
 {
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= total_tokens) return;
@@ -949,6 +885,7 @@ __global__ void k_lex_classify_tokens(
         uint64_t nv = 0;
         uint16_t nf = 0;
         parse_number_token(s, len, nk, nv, nf);
+        if (nf==InvalidFloat) atomicMin(first_invalid,off);
         if (nk != TK_INT) d_kind[tid] = nk;
         d_val[tid] = nv;
         if (nf != 0) d_flags[tid] = nf;
@@ -1011,7 +948,7 @@ static GpuLexCache g_lex_cache;
 inline void lex_release_cache() { g_lex_cache.release_all(); }
 
 // Host wrapper for Data-Parallel GPU Lexer (returns timing in ms)
-inline void run_gpu_data_parallel_lexer(
+inline bool run_gpu_data_parallel_lexer(
     TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
     double& out_dfa_ms, double& out_tok_ms)
@@ -1088,7 +1025,10 @@ inline void run_gpu_data_parallel_lexer(
                                                 ts.d_kind, ts.d_off, ts.d_len, ts.d_flags);
         if (tr_lex) cudaEventRecord(el_e);
         uint32_t tgrid = (total_tokens + 255) / 256;
-        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens);
+        // Chunk counts are dead after the scan. Reuse one word for the
+        // earliest malformed literal, without a second token traversal.
+        CUDA_CHECK(cudaMemsetAsync(d_chunk_counts,0xff,sizeof(uint32_t)));
+        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens, d_chunk_counts);
     } else if (tr_lex) {
         cudaEventRecord(el_e);
     }
@@ -1111,4 +1051,13 @@ inline void run_gpu_data_parallel_lexer(
     }
     out_dfa_ms = ms1;
     out_tok_ms = ms2;
+    if (total_tokens) {
+        uint32_t invalid;
+        CUDA_CHECK(cudaMemcpy(&invalid,d_chunk_counts,sizeof(invalid),cudaMemcpyDeviceToHost));
+        if (invalid!=UINT32_MAX) {
+            fprintf(stderr,"gpucc: invalid floating literal at preprocessed byte %u\n",invalid);
+            return false;
+        }
+    }
+    return true;
 }

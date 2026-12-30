@@ -1,6 +1,6 @@
 #pragma once
 #include "common.cuh"
-#include "gpu_ptx_literal.cuh"
+#include "gpu_literal.cuh"
 
 // CUDA subset. The first pass indexes complete definitions; the
 // second pass gives each function an independent register file and text slice.
@@ -461,13 +461,16 @@ struct Emitter : Cursor {
         if (ts.d_kind[token]==TK_FLOAT) {
             if (ts.d_flags[token]&TF_LDOUBLE) fail("unsupported long double literal");
             bool single=ts.d_flags[token]&TF_FLOAT32;
-            const char* p=ts.d_src+ts.d_off[token];
-            unsigned n=ts.d_len[token];
-            bool hex=n>=2 && p[0]=='0' && (p[1]=='x' || p[1]=='X');
-            bool viaDouble=single && module->nvccLiterals && !hex;
-            if (module->strict && !literal_bits(p,n-viaDouble,single && !viaDouble,bits)) {
-                fail("invalid floating literal");
-                return {};
+            // Classification already rounded to the source precision.
+            // Only the requested decimal double-round needs the text again.
+            if (single && module->nvccLiterals) {
+                const char* p=ts.d_src+ts.d_off[token];
+                unsigned n=ts.d_len[token];
+                bool hex=n>=2 && p[0]=='0' && (p[1]=='x' || p[1]=='X');
+                if (!hex && !gpucc_fp::literal_bits(p,n-1,false,bits)) {
+                    fail("invalid floating literal");
+                    return {};
+                }
             }
             if (!single) {
                 write("mov.b64 "); reg(r,'d'); write(", 0x");
@@ -475,8 +478,7 @@ struct Emitter : Cursor {
                 finish();
                 return {Double,r};
             }
-            unsigned u=module->strict && !viaDouble ? unsigned(bits) :
-                       __float_as_uint(__double2float_rn(__longlong_as_double((long long)bits)));
+            unsigned u=__float_as_uint(__double2float_rn(__longlong_as_double((long long)bits)));
             write("mov.b32 "); reg(r); write(", "); number(u); finish();
             return {Float,r};
         }
