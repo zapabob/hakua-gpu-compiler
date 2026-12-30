@@ -549,7 +549,79 @@ struct Emitter : Cursor {
         write("add.u64 "); reg(r,'d'); write(", "); reg(r,'d'); write(", "); reg(v.reg,'d'); finish();
         return r;
     }
+    __device__ const char* atomicOp(unsigned id) {
+        if (word(id,"atomicAdd")) return "add";
+        if (word(id,"atomicSub")) return "sub";
+        if (word(id,"atomicMin")) return "min";
+        if (word(id,"atomicMax")) return "max";
+        if (word(id,"atomicAnd")) return "and";
+        if (word(id,"atomicOr")) return "or";
+        if (word(id,"atomicXor")) return "xor";
+        if (word(id,"atomicExch")) return "exch";
+        if (word(id,"atomicCAS")) return "cas";
+        return nullptr;
+    }
+    __device__ Value atomicCall(unsigned id,const char* op,unsigned depth) {
+        if (fn->role!=Kernel) { fail("atomics require a kernel address space"); return {}; }
+        bool subscript=take(TK_AMP);
+        unsigned nameId=identifier();
+        if (!ok()) return {};
+        auto* v=lookup(nameId);
+        if (!v) return {};
+        Type t=v->decl.type;
+        if (v->decl.readonly || (v->decl.space!=Global && v->decl.space!=Shared)) {
+            fail("atomic requires writable global or shared memory"); return {};
+        }
+        bool add=word(id,"atomicAdd"), sub=word(id,"atomicSub"), cas=word(id,"atomicCAS");
+        bool ordered=word(id,"atomicMin") || word(id,"atomicMax");
+        if (t!=Int && t!=UInt && !(add && floating(t)) && !(t==Float && word(id,"atomicExch"))) {
+            fail("unsupported atomic operand type"); return {};
+        }
+        if (add && t==Float && module->strict && v->decl.space==Global) {
+            fail("global float atomicAdd may flush subnormals under --fp-strict"); return {};
+        }
+        unsigned ptr=v->reg;
+        if (subscript) ptr=address(*v,depth);
+        else if (take(TK_PLUS)) ptr=offset(*v,expression(0,depth+1));
+        require(TK_COMMA,"expected atomic value");
+        Value a=convert(expression(0,depth+1),t), b{};
+        if (cas) {
+            require(TK_COMMA,"expected atomic replacement");
+            b=convert(expression(0,depth+1),t);
+        }
+        require(TK_RPAREN,"expected end of atomic call");
+        if (!ok()) return {};
+        if (sub) {
+            unsigned neg=fresh();
+            write("neg.s32 "); reg(neg); comma(a.reg); finish();
+            a.reg=neg;
+        }
+        // Keep the old value even for a standalone call. Expressions such
+        // as scatter indices depend on the pre-update value.
+        unsigned r=fresh();
+        write(v->decl.space==Shared?"atom.shared.":"atom.global.");
+        write(sub?"add":op);
+        write(ordered ? suffix(t) : add || sub ? (floating(t)?suffix(t):".u32") : ".b32");
+        ch(' '); reg(r,bank(t)); write(", ["); reg(ptr,'d'); ch(']'); comma(a.reg,t);
+        if (cas) comma(b.reg,t);
+        finish();
+        return {t,r};
+    }
     __device__ Value call(unsigned id, unsigned depth) {
+        if (auto op=atomicOp(id)) return atomicCall(id,op,depth);
+        if (word(id,"max") || word(id,"min")) {
+            Value a=expression(0,depth+1);
+            require(TK_COMMA,"expected second integer argument");
+            Value b=expression(0,depth+1);
+            require(TK_RPAREN,"expected end of integer min/max");
+            if (a.type!=b.type || (a.type!=Int && a.type!=UInt)) {
+                fail("min/max require matching 32-bit integers"); return {};
+            }
+            unsigned r=fresh();
+            write(word(id,"min")?"min":"max"); write(suffix(a.type)); ch(' ');
+            reg(r); comma(a.reg); comma(b.reg); finish();
+            return {a.type,r};
+        }
         if (word(id,"__bfloat162float")) {
             Value bits=expression(0,depth+1);
             require(TK_RPAREN,"expected end of bfloat conversion");
@@ -1148,6 +1220,14 @@ struct Emitter : Cursor {
             require(TK_SEMI,"expected ';'");
             write(word(target+7,"\"griddepcontrol.wait;\"")?"griddepcontrol.wait;\n":"griddepcontrol.launch_dependents;\n");
             return;
+        }
+        if (!deref && kind()==TK_LPAREN) {
+            if (auto op=atomicOp(id)) {
+                ++pos;
+                atomicCall(id,op,depth);
+                require(TK_SEMI,"expected ';' after atomic call");
+                return;
+            }
         }
         if (word(id,"__threadfence")) {
             require(TK_LPAREN,"expected '('"); require(TK_RPAREN,"expected ')'");

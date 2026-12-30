@@ -158,6 +158,19 @@ bytes. Oversized requests fail without launching. Plain PTX users must configure
 the attribute in their own driver code. See [the integration test](../tests/ptx_driver.cpp)
 for context setup and result checks.
 
+## Atomic updates
+
+Kernel bodies can apply `atomicAdd`, `atomicSub`, `atomicMin`, `atomicMax`,
+`atomicAnd`, `atomicOr`, `atomicXor`, `atomicExch` and `atomicCAS` to writable
+global or shared arrays of 32-bit signed or unsigned integers. The result
+is the value before the update. Pass a pointer, `ptr + index` or
+`&array[index]`. The compiler also accepts `atomicAdd` on float and double
+and `atomicExch` on float. In strict mode, global float addition is
+rejected because that operation can flush subnormal values to zero.
+Atomic operations on local arrays, in device helpers and on 64-bit
+integers are outside this subset. Integer `min` and `max` require two
+arguments of the same 32-bit type.
+
 ## Floating-point verification
 
 Use `--fp-strict` for the supported CUDA binary32 and binary64 operations. The emitter

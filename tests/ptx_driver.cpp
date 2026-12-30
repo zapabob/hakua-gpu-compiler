@@ -165,6 +165,20 @@ int main(int argc, char** argv) {
         pointers[i]=value+2+(i==0?1:value);
     }
     verify(out,pointers,"shared, local and global helper pointers");
+    DRIVER(cuMemsetD32(out,0,65));
+    DRIVER(cuMemsetD32(x,0,1));
+    DRIVER(cuMemsetD32(y,0,2));
+    void* tickets[]={&out,&x,&y};
+    run(module,"tickets",17,1,64,1,tickets);
+    std::vector<unsigned> counts(65,17);
+    counts[64]=17*64;
+    verify(out,counts,"shared tickets and contended global counters");
+    verify(x,std::vector<float>{544.0f},"float atomicAdd");
+    verify(y,std::vector<double>{272.0},"double atomicAdd");
+    DRIVER(cuMemsetD32(out,42,1));
+    void* values[]={&out};
+    run(module,"atomic_values",1,1,1,1,values);
+    verify(out,std::vector<int>{12,42,7,-8,-8,-12,15,13,5,13,-8},"atomic return values");
     DRIVER(cuMemFree(out));
     DRIVER(cuMemFree(y));
     DRIVER(cuMemFree(x));

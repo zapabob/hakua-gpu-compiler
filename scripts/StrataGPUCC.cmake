@@ -211,6 +211,22 @@ function(gpucc_strata_zstd)
     set_target_properties(gpucc_${group}_verify PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES "86;120")
     add_custom_target(gpucc_${group}_check COMMAND gpucc_${group}_verify DEPENDS gpucc_${group}_verify VERBATIM)
   endforeach()
+  if(GPUCC_STRATA_ROUTING)
+    find_program(GPUCC_UV uv REQUIRED)
+    gpucc_strata_entries(strata_qwen35 routing src/qwen35/q36_engine.cu)
+    set(entry_dir "${CMAKE_CURRENT_BINARY_DIR}/gpucc-entries")
+    # The relocated host unit still includes q36_kernels.cuh by basename.
+    set_property(SOURCE "${entry_dir}/routing.cu" TARGET_DIRECTORY strata_qwen35
+      APPEND PROPERTY INCLUDE_DIRECTORIES "${engine}/src/qwen35")
+    add_executable(gpucc_routing_verify EXCLUDE_FROM_ALL
+      "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tests/strata_routing.cu"
+      "${entry_dir}/routing.kernels.cu")
+    add_dependencies(gpucc_routing_verify gpucc_generate_routing)
+    target_include_directories(gpucc_routing_verify PRIVATE "${entry_dir}")
+    set_target_properties(gpucc_routing_verify PROPERTIES CUDA_STANDARD 17 CUDA_ARCHITECTURES "86;120")
+    add_custom_target(gpucc_routing_check COMMAND gpucc_routing_verify
+      DEPENDS gpucc_routing_verify VERBATIM)
+  endif()
   if(GPUCC_STRATA_ENTRIES)
     find_program(GPUCC_UV uv REQUIRED)
     gpucc_strata_entries(strata_hy4 hy4 src/hy4flash/run/hy4_main.hip.cpp)

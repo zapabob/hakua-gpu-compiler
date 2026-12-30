@@ -155,3 +155,37 @@ __global__ void subgroup_exchange(double* output) {
     double partner=__shfl_xor_sync(0xffffffffu,x,2,8);
     output[i]=left+right*128.0+selected*16384.0+partner*2097152.0;
 }
+
+__global__ void tickets(unsigned* out, float* sum, double* total) {
+    __shared__ unsigned issued[1];
+    if (threadIdx.x==0) issued[0]=0u;
+    __syncthreads();
+    unsigned slot=atomicAdd(&issued[0],1u);
+    atomicAdd(out+slot,1u);
+    atomicAdd(sum,0.5f);
+    atomicAdd(total,0.25);
+    __syncthreads();
+    if (threadIdx.x==0) atomicAdd(&out[64],issued[0]);
+}
+
+__global__ void atomic_values(int* data) {
+    int a=atomicExch(data,7);
+    int b=atomicCAS(&data[0],7,-8);
+    int c=atomicCAS(data,99,11);
+    int d=atomicMin(data,-12);
+    int e=atomicMax(data,15);
+    int f=atomicSub(data,2);
+    int g=atomicAnd(data,7);
+    int h=atomicOr(data,8);
+    int j=atomicXor(data,1);
+    data[1]=a;
+    data[2]=b;
+    data[3]=c;
+    data[4]=d;
+    data[5]=e;
+    data[6]=f;
+    data[7]=g;
+    data[8]=h;
+    data[9]=j;
+    data[10]=min(d,max(c,e));
+}

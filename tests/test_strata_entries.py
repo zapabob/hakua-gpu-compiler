@@ -51,15 +51,21 @@ def test_cuda_job_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, check: calls.append(cmd))
     jobs = [Entry(g, tmp_path / (g + "_src.cu"), tmp_path / (g + ".cu"))
-            for g in ("gdn", "hy4", "gr", "ncx")]
+            for g in ("gdn", "hy4", "gr", "ncx", "routing")]
     modules = compile_entries("gpucc", tmp_path, jobs, tmp_path)
     command, = calls
-    first, second = [i for i, flag in enumerate(command) if flag == "--next"]
-    whole, hy4, ncx = command[:first], command[first+1:second], command[second+1:]
+    first, second, third = [i for i, flag in enumerate(command) if flag == "--next"]
+    whole, hy4 = command[:first], command[first+1:second]
+    ncx, routing = command[second+1:third], command[third+1:]
     assert "--device-only" in whole and "--outdir" in whole
     assert all(str(jobs[i].source) in whole for i in (0, 2))
     assert modules[jobs[0]].parent == modules[jobs[2]].parent
-    assert len(set(modules.values())) == 4
+    assert len(set(modules.values())) == 5
+    assert "--fp-strict" in routing and "--external-math" not in routing
+    assert "--external-math" in ncx and "--fp-strict" not in ncx
+    assert [arg for arg in routing if arg.startswith("--device-entry=")] == [
+        "--device-entry=k_route_count", "--device-entry=k_route_scan", "--device-entry=k_route_scatter"
+    ]
     assert "-DHY4_CUDA=1" in hy4 and "-DHY4_CUDA=1" not in ncx
     assert "-arch=sm_120" in ncx and "-arch=sm_86" in hy4
     assert "--device-entry=k_hy4_arch_probe" in hy4

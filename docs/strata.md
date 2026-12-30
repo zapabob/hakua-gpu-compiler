@@ -200,6 +200,23 @@ The comparison uses explicit rounding and precise division. It covers
 padding and in-place output and checks that the fixture distinguishes the
 two accumulation modes. It does not test an entire inference run.
 
+## Qwen3.6 expert routing
+
+With the unified engine and `strata_qwen35` enabled, add
+`-DGPUCC_STRATA_ROUTING=ON` to the configuration. The hook selects
+`k_route_count`, `k_route_scan` and `k_route_scatter` from
+`src/qwen35/q36_engine.cu` and emits their PTX in strict mode. NVCC
+packages the inline PTX and compiles the rest of the file. The option
+is independent of `GPUCC_STRATA_ENTRIES`.
+
+Run `cmake --build build-win/strata-unified --target gpucc_routing_check -j1`.
+The check executes both the selected bodies and their original NVCC
+versions. Concurrent updates can assign different row numbers within
+one expert. The check compares counts, bounds and maximum load, then
+checks every destination and inverse mapping against its input and
+verifies the guard region. It exercises partial blocks and sends up to
+65,539 entries to a single expert.
+
 ## Elementwise kernels
 
 Set `-DGPUCC_STRATA_ELEMENTWISE=ON` in the unified build. GPUCC compiles

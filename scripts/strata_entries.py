@@ -9,6 +9,11 @@ from pathlib import Path
 
 # CUDA inline PTX constraints in source parameter order.
 GROUPS = {
+    "routing": {
+        "k_route_count": "lrl",
+        "k_route_scan": "lrlll",
+        "k_route_scatter": "lrrllll",
+    },
     "elementwise": {
         "embedding_gather_kernel": "llllrrrl",
         "scale_kernel": "llf",
@@ -110,7 +115,8 @@ def compile_entries(compiler: str, include: Path, entries: list[Entry], folder: 
     for entry in entries:
         group = entry.group
         sm = 120 if group == "ncx" else 86
-        flags = ["--external-math", f"-arch=sm_{sm}", f"-I{include}", f"-I{entry.source.parent}"]
+        maths = "--fp-strict" if group == "routing" else "--external-math"
+        flags = [maths, f"-arch=sm_{sm}", f"-I{include}", f"-I{entry.source.parent}"]
         if group in ("gdn", "gr"):
             flags.append("--device-only")
         else:
@@ -258,6 +264,7 @@ def render(args: Entry, module: str) -> dict[Path, str]:
     if args.group in ("gdn", "gr", "elementwise"):
         compiled = compiled.replace("gpucc_math_", f"gpucc_{args.group}_math_")
     anchor = {"hy4": "using namespace hy4;", "ncx": "namespace ncx::sm120 {",
+              "routing": "namespace {",
               "elementwise": "namespace strata::kernels {",
               "gr": "namespace strata::kernels {", "gdn": "namespace strata::kernels {"}[args.group]
     start = unique("^" + re.escape(anchor) + "$", source).start()
