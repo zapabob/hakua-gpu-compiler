@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.strata_entries import inline, unique, update
+from scripts.strata_entries import Entry, compile_entries, inline, unique, update
 
 MODULE = """.visible .entry k(.param .u64 arg0, .param .b32 arg1)
 {
@@ -46,6 +46,41 @@ def test_unchanged_output_retains_timestamp(tmp_path: Path) -> None:
     update(output, "updated")
     assert output.read_text() == "updated"
 
+
+def test_cuda_job_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, check: calls.append(cmd))
+    jobs = [Entry(g, tmp_path / (g + "_src.cu"), tmp_path / (g + ".cu"))
+            for g in ("gdn", "hy4", "gr", "ncx")]
+    modules = compile_entries("gpucc", tmp_path, jobs, tmp_path)
+    command, = calls
+    first, second = [i for i, flag in enumerate(command) if flag == "--next"]
+    whole, hy4, ncx = command[:first], command[first+1:second], command[second+1:]
+    assert "--device-only" in whole and "--outdir" in whole
+    assert all(str(jobs[i].source) in whole for i in (0, 2))
+    assert modules[jobs[0]].parent == modules[jobs[2]].parent
+    assert len(set(modules.values())) == 4
+    assert "-DHY4_CUDA=1" in hy4 and "-DHY4_CUDA=1" not in ncx
+    assert "-arch=sm_120" in ncx and "-arch=sm_86" in hy4
+    assert "--device-entry=k_hy4_arch_probe" in hy4
+    assert "--device-entry=k_bf16_to_f32_sm120" in ncx
+
+
+@pytest.mark.skipif("GPUCC_TEST_COMPILER" not in os.environ, reason="needs gpucc")
+def test_parallel_device_modules(tmp_path: Path) -> None:
+    entries = []
+    for group, value in (("gdn", 11), ("gr", 17)):
+        src = tmp_path / f"native_{group}.cu"
+        src.write_text(f"__global__ void same(int* out) {{ out[0]={value}; }}")
+        entries.append(Entry(group, src, tmp_path / f"{group}.cu"))
+    compiler = os.environ["GPUCC_TEST_COMPILER"]
+    together = compile_entries(compiler, tmp_path, entries, tmp_path)
+    assert together[entries[0]].read_bytes() != together[entries[1]].read_bytes()
+    for item in entries:
+        alone = compile_entries(compiler, tmp_path, [item], tmp_path)
+        assert alone[item].read_bytes() == together[item].read_bytes()
+
+
 @pytest.mark.skipif("GPUCC_TEST_COMPILER" not in os.environ, reason="needs gpucc")
 def test_kernel_edit_isolated_from_host(tmp_path: Path) -> None:
     src = tmp_path / "sample.hip.cpp"
@@ -77,3 +112,15 @@ void host_only() {}
     assert original != kernel.read_bytes()
     assert "host_only" in host.read_text()
     assert "host_only" not in kernel.read_text()
+
+    # A later module can compile successfully but fail the Strata ABI checks.
+    # Keep the entire previous generation in that case.
+    previous = {p: p.read_bytes() for p in tmp_path.glob("hy4.*")}
+    src.write_text(unit.replace("*p = 1", "*p = 3"))
+    invalid = tmp_path / "invalid.cu"
+    invalid.write_text("__global__ void unrelated(int* out) { out[0]=4; }")
+    failed = subprocess.run(command + ["--also", "gr", str(invalid), str(tmp_path / "gr.cu")],
+                            capture_output=True, text=True)
+    assert failed.returncode and "down_silu" in failed.stderr
+    assert previous == {p: p.read_bytes() for p in tmp_path.glob("hy4.*")}
+    assert not list(tmp_path.glob("gr.*"))

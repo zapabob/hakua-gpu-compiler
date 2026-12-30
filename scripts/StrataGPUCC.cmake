@@ -55,21 +55,24 @@ function(gpucc_strata_entries target group original)
   if(NOT original IN_LIST files)
     message(FATAL_ERROR "Missing CUDA input ${target}/${original}")
   endif()
-  set(tool "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/strata_entries.py")
   set(input "${root}/${original}")
   set(output "${CMAKE_CURRENT_BINARY_DIR}/gpucc-entries/${group}")
   get_filename_component(local_dir "${input}" DIRECTORY)
   file(GLOB_RECURSE entry_headers CONFIGURE_DEPENDS
     "${local_dir}/*.h" "${local_dir}/*.hpp" "${local_dir}/*.cuh" "${local_dir}/*.inl"
     "${engine}/include/*.h" "${engine}/include/*.hpp" "${engine}/include/*.cuh" "${engine}/include/*.inl")
-  add_custom_command(OUTPUT "${output}.cu" "${output}.cuh" "${output}.kernels.cu" "${output}.reference.cuh"
-    BYPRODUCTS "${output}.ptx"
-    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/gpucc-entries"
-    COMMAND "${GPUCC_UV}" run --no-project python "${tool}" "${group}"
-      "${GPUCC_EXECUTABLE}" "${input}" "${output}.cu" --include "${engine}/include"
-    DEPENDS "${GPUCC_EXECUTABLE}" "${tool}" "${input}" ${entry_headers} ${headers}
-    COMMENT "gpucc PTX: ${original}" JOB_POOL gpucc_strata VERBATIM)
-  add_custom_target(gpucc_generate_${group} DEPENDS "${output}.cu" "${output}.cuh" "${output}.kernels.cu" "${output}.reference.cuh")
+  if(entry_args)
+    list(APPEND entry_args --also "${group}" "${input}" "${output}.cu")
+  else()
+    set(entry_args "${group}" "${GPUCC_EXECUTABLE}" "${input}" "${output}.cu")
+  endif()
+  list(APPEND entry_inputs "${input}" ${entry_headers})
+  list(APPEND entry_products "${output}.cu" "${output}.cuh" "${output}.kernels.cu" "${output}.reference.cuh")
+  list(APPEND entry_modules "${output}.ptx")
+  foreach(var IN ITEMS entry_args entry_inputs entry_products entry_modules)
+    set(${var} "${${var}}" PARENT_SCOPE)
+  endforeach()
+  add_custom_target(gpucc_generate_${group} DEPENDS "${output}.cu")
   add_dependencies(${target} gpucc_generate_${group})
   list(REMOVE_ITEM files "${original}")
   set_property(TARGET ${target} PROPERTY SOURCES "${files};${output}.cu;${output}.kernels.cu")
@@ -158,6 +161,10 @@ function(gpucc_strata_zstd)
       WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/gpucc-zstd"
       DEPENDS gpucc_strata_reader_check VERBATIM)
   endif()
+  set(entry_args "")
+  set(entry_inputs "")
+  set(entry_products "")
+  set(entry_modules "")
   foreach(group IN ITEMS gdn gr)
     string(TOUPPER "${group}" upper)
     if(NOT GPUCC_STRATA_${upper})
@@ -194,6 +201,7 @@ function(gpucc_strata_zstd)
       set(test gpucc_entries_${sm})
       add_executable(${test} EXCLUDE_FROM_ALL "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tests/strata_entries.cu")
       set_target_properties(${test} PROPERTIES CUDA_ARCHITECTURES ${sm})
+      target_compile_definitions(${test} PRIVATE GPUCC_TEST_SM=${sm})
       set_source_files_properties("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tests/strata_entries.cu"
         PROPERTIES COMPILE_OPTIONS "${gpucc_reference_flags}")
       target_include_directories(${test} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gpucc-entries")
@@ -206,6 +214,18 @@ function(gpucc_strata_zstd)
       endif()
       add_custom_target(${test}_check COMMAND ${test} DEPENDS ${test} VERBATIM)
     endforeach()
+  endif()
+  if(entry_args)
+    set(tool "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/strata_entries.py")
+    list(REMOVE_DUPLICATES entry_inputs)
+    # One Ninja producer for all enabled groups. The bridge preserves
+    # timestamps for unchanged files so NVCC only rebuilds affected objects.
+    add_custom_command(OUTPUT ${entry_products}
+      BYPRODUCTS ${entry_modules}
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/gpucc-entries"
+      COMMAND "${GPUCC_UV}" run --no-project python "${tool}" ${entry_args} --include "${engine}/include"
+      DEPENDS "${GPUCC_EXECUTABLE}" "${tool}" ${entry_inputs} ${headers}
+      COMMENT "gpucc PTX: compile Strata entries in one CUDA context" JOB_POOL gpucc_strata VERBATIM)
   endif()
   if(GPUCC_STRATA_S2 OR GPUCC_STRATA_NORM)
     if(NOT TARGET strata_kernels OR NOT TARGET CUDA::cuda_driver OR NOT TARGET CUDA::cudart)

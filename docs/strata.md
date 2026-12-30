@@ -104,8 +104,8 @@ cmake --build build-win/strata-hy4 --target strata-hy4 -j2
 Use the unified CUDA build with the real SM 120a NCX target, uv and
 Python 3.10 or later. Keep the same settings as above and add
 `-DGPUCC_STRATA_ENTRIES=ON` at configure time. Build `strata` to use the
-new objects. To check just the seven kernels, run these targets with
-the corresponding card visible as device zero.
+new objects. Each test selects a visible GPU matching its architecture
+and fails if no matching card is available.
 
 ```powershell
 cmake --build build-win/strata-unified --target gpucc_entries_86_check
@@ -150,7 +150,14 @@ fixtures does not establish reproducibility for arbitrary model inputs.
   It skips C++ and CUDA-only option expressions. Do not rely on custom
   per-source flags, global C flags or instrumentation being forwarded.
 - One invocation processes the ten decoder files together. A separate
-  batch per SM processes S2 and RMSNorm in one `--next` invocation. A one-job Ninja pool
+  batch per SM processes S2 and RMSNorm in one `--next` invocation.
+  The enabled GDN, GR, Hy4 and NCX groups share a single additional CUDA
+  context. GDN and GR enter the same parallel device batch when their
+  flags and include directories match. Hy4 and NCX use separate jobs
+  within that process. An edit to one group regenerates the enabled set.
+  The bridge validates all wrappers before writing files and preserves
+  timestamps for identical outputs to avoid redundant NVCC builds.
+  A one-job Ninja pool
   limits concurrent gpucc processes. Changing one input rebuilds its
   batch. A gpucc failure fails the build.
 - To return to the ordinary toolchain, configure a clean build directory

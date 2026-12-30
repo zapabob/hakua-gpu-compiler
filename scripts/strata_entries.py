@@ -3,6 +3,8 @@
 import argparse
 import re
 import subprocess
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 # CUDA inline PTX constraints in source parameter order.
@@ -85,6 +87,51 @@ def update(path: Path, text: str) -> None:
         path.write_bytes(data)
 
 
+@dataclass(frozen=True)
+class Entry:
+    group: str
+    source: Path
+    output: Path
+
+
+def compile_entries(compiler: str, include: Path, entries: list[Entry], folder: Path) -> dict[Entry, Path]:
+    """Batch whole modules with identical options and share one CUDA context."""
+    batches = {}
+    for entry in entries:
+        group = entry.group
+        sm = 120 if group == "ncx" else 86
+        flags = ["--external-math", f"-arch=sm_{sm}", f"-I{include}", f"-I{entry.source.parent}"]
+        if group in ("gdn", "gr"):
+            flags.append("--device-only")
+        else:
+            flags.extend(f"--device-entry={name}" for name in GROUPS[group])
+        if group == "hy4":
+            flags.append("-DHY4_CUDA=1")
+        batches.setdefault(tuple(flags), []).append(entry)
+
+    command = [compiler]
+    modules = {}
+    for index, (options, batch) in enumerate(batches.items()):
+        if index:
+            command.append("--next")
+        command.extend(options)
+        command.extend(str(item.source) for item in batch)
+        if len(batch) == 1:
+            dest = folder / (batch[0].group + ".ptx")
+            modules[batch[0]] = dest
+            command.extend(["-o", str(dest)])
+        else:
+            dest = folder / str(index)
+            dest.mkdir()
+            command.extend(["--outdir", str(dest)])
+            for item in batch:
+                modules[item] = dest / (item.source.stem + ".ptx")
+    if len(set(modules.values())) != len(entries):
+        raise ValueError("duplicate PTX output")
+    subprocess.run(command, check=True)
+    return modules
+
+
 def main() -> None:
     """Generate a build-local CUDA translation unit."""
     parser = argparse.ArgumentParser()
@@ -93,7 +140,28 @@ def main() -> None:
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--include", type=Path, required=True)
+    parser.add_argument("--also", nargs=3, action="append", default=[],
+                        metavar=("GROUP", "SOURCE", "OUTPUT"))
     args = parser.parse_args()
+    entries = [Entry(args.group, args.source, args.output)]
+    for group, source, output in args.also:
+        if group not in GROUPS or any(item.group == group for item in entries):
+            parser.error(f"unknown or repeated group: {group}")
+        entries.append(Entry(group, Path(source), Path(output)))
+    # Validate every module before publishing any of the generated wrappers.
+    outputs = {}
+    with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
+        modules = compile_entries(args.compiler, args.include, entries, Path(tmp))
+        for entry, path in modules.items():
+            for target, text in render(entry, path.read_bytes().decode("utf8")).items():
+                if target in outputs:
+                    raise ValueError(f"duplicate entry output: {target}")
+                outputs[target] = text
+    for target, text in outputs.items():
+        update(target, text)
+
+
+def render(args: Entry, module: str) -> dict[Path, str]:
     source = args.source.read_bytes().decode("utf-8").replace("\r\n", "\n")
     group = GROUPS[args.group]
     defs = {}
@@ -109,21 +177,6 @@ def main() -> None:
         ):
             raise ValueError(f"unsupported body in {name}")
         defs[name] = (match, end)
-    ptx = args.output.with_suffix(".ptx")
-    sm = 120 if args.group == "ncx" else 86
-    # GDN helpers share pointers and constants across kernel definitions.
-    # Compile the original device module as a whole to retain their scope.
-    selection = (["--device-only"] if args.group in ("gdn", "gr") else
-                 [f"--device-entry={name}" for name in group])
-    subprocess.run(
-        [args.compiler, "--external-math", f"-arch=sm_{sm}"]
-        + selection
-        + [f"-I{args.include}", f"-I{args.source.parent}"]
-        + (["-DHY4_CUDA=1"] if args.group == "hy4" else [])
-        + [str(args.source), "-o", str(ptx)],
-        check=True,
-    )
-    module = ptx.read_text(encoding="utf8")
     originals = []
     if args.group in ("gdn", "gr"):
         constant, first = ("S", "conv_silu") if args.group == "gdn" else ("THREADS", "down_silu")
@@ -170,10 +223,7 @@ def main() -> None:
     )
     ns = f"namespace gpucc_{args.group} {{\n"
     include = f'#include "{args.group}.cuh"\n'
-    update(
-        args.output.with_suffix(".cuh"),
-        prefix + ns + "\n".join(declarations) + "\n}\n",
-    )
+    header = prefix + ns + "\n".join(declarations) + "\n}\n"
     helpers = []
     for name in sorted(set(re.findall(r"call \(result\), gpucc_math_(\w+),", module))):
         if name not in {"logf", "log1pf", "tanhf", "expf", "fast_expf", "rsqrtf"}:
@@ -186,14 +236,17 @@ def main() -> None:
     compiled = include + "".join(helpers) + ns + "\n".join(kernels) + "\n}\n"
     if args.group in ("gdn", "gr"):
         compiled = compiled.replace("gpucc_math_", f"gpucc_{args.group}_math_")
-    update(args.output.with_suffix(".kernels.cu"), compiled)
-    # Test-only NVCC reference. Preserve the exact original kernel bodies.
-    update(args.output.with_suffix(".reference.cuh"), "\n".join(originals) + "\n")
     anchor = {"hy4": "using namespace hy4;", "ncx": "namespace ncx::sm120 {",
               "gr": "namespace strata::kernels {", "gdn": "namespace strata::kernels {"}[args.group]
     start = unique("^" + re.escape(anchor) + "$", source).start()
     source = source[:start] + include + source[start:]
-    update(args.output, source)
+    return {
+        args.output: source,
+        args.output.with_suffix(".ptx"): module,
+        args.output.with_suffix(".cuh"): header,
+        args.output.with_suffix(".kernels.cu"): compiled,
+        args.output.with_suffix(".reference.cuh"): "\n".join(originals) + "\n",
+    }
 
 
 if __name__ == "__main__":

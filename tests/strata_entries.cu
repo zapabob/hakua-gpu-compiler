@@ -45,8 +45,26 @@ static void compare(const char* name, const T* got, const T* expected, int count
 }
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "failed line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
-#define SYNC() CHECK(cudaDeviceSynchronize() == cudaSuccess)
+#define SYNC() do { CHECK(cudaGetLastError() == cudaSuccess); CHECK(cudaDeviceSynchronize() == cudaSuccess); } while (0)
 int main() {
+#ifdef GPUCC_TEST_SM
+    int count=0, selected=-1;
+    CHECK(cudaGetDeviceCount(&count)==cudaSuccess);
+    for (int device=0;device<count;++device) {
+        cudaDeviceProp prop{};
+        CHECK(cudaGetDeviceProperties(&prop,device)==cudaSuccess);
+        if (10*prop.major+prop.minor==GPUCC_TEST_SM) {
+            selected=device;
+            std::printf("Strata entries sm_%d on %s\n",GPUCC_TEST_SM,prop.name);
+            break;
+        }
+    }
+    if (selected<0) {
+        std::fprintf(stderr,"No visible device for sm_%d\n",GPUCC_TEST_SM);
+        return 1;
+    }
+    CHECK(cudaSetDevice(selected)==cudaSuccess);
+#endif
     int* ids;
     float* x;
     __half* y;
@@ -55,6 +73,7 @@ int main() {
     CHECK(cudaMallocManaged(&y, 130*sizeof(__half)) == cudaSuccess);
     ids[0] = 0;
     k_hy4_arch_probe<<<1,1>>>(nullptr);
+    CHECK(cudaGetLastError()==cudaSuccess);
     k_hy4_arch_probe<<<1,1>>>(ids);
     SYNC();
     CHECK(ids[0] == 1);
