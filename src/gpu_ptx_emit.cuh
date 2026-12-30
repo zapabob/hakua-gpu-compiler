@@ -133,7 +133,7 @@ struct Cursor {
         else f.role = Launcher;
         if (!take(TK_INLINE)) f.forceInline=match("__forceinline__");
         f.result = type();
-        if (f.result>=I64) fail("unsupported device return width");
+        if (f.result>=I64 && f.result!=U16) fail("unsupported device return width");
         if ((f.role == Helper) == (f.result == Void))
             fail("kernels and host wrappers return void, device helpers return a scalar");
         if (match("__launch_bounds__")) {
@@ -181,6 +181,16 @@ static __global__ void locate_entries(TokenStreamSoA ts, const TuDesc* tus, Modu
          offset+=gridDim.x*blockDim.x) {
         unsigned i=tu.tok_start+offset;
         if (ts.d_len[i]!=10) continue; // __device__ and __global__
+        if (c.word(i,"__device__") && i+4<c.end && entries.helperMask) {
+            unsigned type=i+1;
+            if (c.word(type,"inline") || c.word(type,"__forceinline__")) ++type;
+            if (c.word(type+2,"(")) {
+                for (unsigned j=0;j<entries.count;++j) {
+                    if (!(entries.helperMask&(1u<<j)) || !c.word(type+1,entries.names[j])) continue;
+                    if (atomicCAS(&m->entryStart[j],0u,i+1)!=0) atomicExch(&m->duplicateEntry,1u);
+                }
+            }
+        }
         if (c.word(i,"__device__") && i+16<c.end) {
             unsigned j=i+1;
             if (c.word(j,"__forceinline__") || c.word(j,"inline")) ++j;
@@ -216,7 +226,7 @@ static __global__ void locate_entries(TokenStreamSoA ts, const TuDesc* tus, Modu
             ++id;
         }
         for (unsigned j=0;j<entries.count;++j) {
-            if (!c.word(id,entries.names[j])) continue;
+            if ((entries.helperMask&(1u<<j)) || !c.word(id,entries.names[j])) continue;
             if (atomicCAS(&m->entryStart[j],0u,i+1)!=0) atomicExch(&m->duplicateEntry,1u);
         }
     }
@@ -236,13 +246,20 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
     if (entries.count) {
         if (m->nintrinsics>16 || m->nadapters>16) { c.fail("too many inline intrinsics"); return; }
         if (m->duplicateEntry) { c.fail("duplicate device entry definition"); return; }
-        for (unsigned j=0;j<entries.count;++j) {
-            if (!m->entryStart[j]) { c.fail("requested device entry not found"); return; }
-            c.pos=m->entryStart[j]-1;
-            c.signature(m->functions[j]);
-            if (!c.ok()) return;
+        // Keep helpers before kernels for lookup regardless of CLI ordering.
+        for (int helper=1;helper>=0;--helper) {
+            for (unsigned j=0;j<entries.count;++j) {
+                if (int((entries.helperMask>>j)&1u)!=helper) continue;
+                if (!m->entryStart[j]) { c.fail("requested device entry not found"); return; }
+                c.pos=m->entryStart[j]-1;
+                Function& f=m->functions[m->count++];
+                c.signature(f);
+                if (!c.ok()) return;
+                if (helper) f.forceInline=true;
+                else ++m->kernels;
+            }
         }
-        m->count=m->kernels=entries.count;
+        if (!m->kernels) c.fail("expected at least one named kernel");
         m->sm=sm;
         return;
     }
@@ -437,6 +454,12 @@ struct Emitter : Cursor {
         if (a.type==Half || a.type==BFloat) {
             if (a.type!=target) fail("explicit half conversion required");
             return a;
+        }
+        if (target==U16) {
+            Value bits=convert(a,UInt);
+            unsigned r=fresh();
+            write("and.b32 "); reg(r); comma(bits.reg); write(", 65535"); finish();
+            return {Int,r};
         }
         if (a.type==target || (!floating(a.type) && !floating(target) && wide(a.type)==wide(target))) return {target,a.reg};
         unsigned r=fresh();
@@ -706,7 +729,7 @@ struct Emitter : Cursor {
         write("call ("); reg(r,bank(f->result)); write("), "); name(id); write(", (");
         for (unsigned i=0;i<f->argc;++i) { if(i) write(", "); reg(args[i],f->args[i].space==Scalar?bank(f->args[i].type):'d'); }
         write(");\n");
-        return {f->result,r};
+        return {f->result==U16?Int:f->result,r};
     }
     // Emit into the caller's register and label sequence. Only the
     // lexical scope and return continuation are local to this call.
@@ -736,16 +759,16 @@ struct Emitter : Cursor {
         --inlineDepth;
         returnReg=prevReg; returnLabel=prevLabel;
         fn=caller; pos=resume; end=limit; scopeBase=base; nvars=saved;
-        return {callee->result,result};
+        return {callee->result==U16?Int:callee->result,result};
     }
     __device__ Value primary(unsigned depth) {
         if (take(TK_LPAREN)) {
             if (fn->role!=Launcher && (kind()==TK_LONG || kind()==TK_INT_KW ||
                                        kind()==TK_UNSIGNED || kind()==TK_FLOAT_KW || kind()==TK_DOUBLE || word(pos,"size_t") ||
-                                       word(pos,"int64_t") || word(pos,"int32_t") || word(pos,"uint32_t"))) {
+                                       word(pos,"int64_t") || word(pos,"int32_t") || word(pos,"uint32_t") || word(pos,"uint16_t"))) {
                 Type target=type();
                 require(TK_RPAREN,"expected end of cast");
-                return convert(expression(8,depth+1),target);
+                return convert(expression(9,depth+1),target);
             }
             Value a=expression(0,depth+1);
             require(TK_RPAREN,"expected ')'");
@@ -760,7 +783,7 @@ struct Emitter : Cursor {
             hostLet(r); number(width(t)); return hostEnd(r);
         }
         if (take(TK_MINUS)) {
-            Value a=expression(8,depth+1);
+            Value a=expression(9,depth+1);
             unsigned r=fresh();
             if (fn->role==Launcher) {
                 hostLet(r); ch('-'); temp(a.reg); return hostEnd(r);
@@ -840,7 +863,7 @@ struct Emitter : Cursor {
             unsigned r=fresh();
             hostLet(r); ch('a'); number(v->reg); return hostEnd(r);
         }
-        if (v->decl.space==Scalar) return {v->decl.type,v->reg};
+        if (v->decl.space==Scalar) return {v->decl.type==U16?Int:v->decl.type,v->reg};
         if (v->decl.space==Global && kind()==TK_QUEST) return {U64,v->reg};
         return load_element(v,address(*v,depth));
     }
@@ -855,13 +878,14 @@ struct Emitter : Cursor {
         return {v->decl.type==U8 || v->decl.type==U16?Int:v->decl.type,r};
     }
     __device__ int precedence(unsigned op) {
-        if (op==TK_STAR || op==TK_SLASH || op==TK_PERCENT) return 7;
-        if (op==TK_PLUS || op==TK_MINUS) return 6;
+        if (op==TK_STAR || op==TK_SLASH || op==TK_PERCENT) return 8;
+        if (op==TK_PLUS || op==TK_MINUS) return 7;
         // The lexer represents a launch terminator as TK_SHR followed by TK_GT.
-        if (op==TK_SHR || op==TK_SHL) return fn->role==Launcher ? -1 : 5;
-        if (op>=TK_LT && op<=TK_GE) return 4;
-        if (op==TK_EQ || op==TK_NE) return 3;
-        if (op==TK_AMP) return 2;
+        if (op==TK_SHR || op==TK_SHL) return fn->role==Launcher ? -1 : 6;
+        if (op>=TK_LT && op<=TK_GE) return 5;
+        if (op==TK_EQ || op==TK_NE) return 4;
+        if (op==TK_AMP) return 3;
+        if (fn->role!=Launcher && op==TK_PIPE) return 2;
         if (fn->role!=Launcher && op==TK_LAND) return 1;
         if (fn->role!=Launcher && op==TK_LOR) return 0;
         return -1;
@@ -873,7 +897,7 @@ struct Emitter : Cursor {
     }
     __device__ Value binary(unsigned op, Value a, Value b) {
         bool shift=op==TK_SHL || op==TK_SHR;
-        if ((shift || op==TK_AMP) && (fn->role==Launcher || floating(a.type) || floating(b.type))) {
+        if ((shift || op==TK_AMP || op==TK_PIPE) && (fn->role==Launcher || floating(a.type) || floating(b.type))) {
             fail("bit operations require device integers");
             return {};
         }
@@ -891,7 +915,7 @@ struct Emitter : Cursor {
         Type t=shift?a.type:arithmetic_type(a.type,b.type);
         a=convert(a,t); b=convert(b,shift?UInt:t);
         unsigned r=fresh();
-        bool compare=precedence(op)==3 || precedence(op)==4;
+        bool compare=precedence(op)==4 || precedence(op)==5;
         unsigned begin=used;
         if (compare) {
             write("setp.");
@@ -899,13 +923,13 @@ struct Emitter : Cursor {
                   op==TK_GE ? "ge" : op==TK_EQ ? "eq" : floating(t) ? "neu" : "ne");
         } else {
             if (op==TK_PERCENT && floating(t)) fail("floating point remainder is unsupported");
-            write(op==TK_AMP?"and":op==TK_SHL?"shl":op==TK_SHR?"shr":
+            write(op==TK_PIPE?"or":op==TK_AMP?"and":op==TK_SHL?"shl":op==TK_SHR?"shr":
                   op==TK_PLUS ? (floating(t) ? "add.rn" : "add") :
                   op==TK_MINUS ? (floating(t) ? "sub.rn" : "sub") :
                   op==TK_STAR ? (floating(t) ? "mul.rn" : "mul.lo") :
                   op==TK_SLASH ? (floating(t) ? "div.rn" : "div") : "rem");
         }
-        write(op==TK_SHL || op==TK_AMP ? (wide(t)?".b64":".b32") : suffix(t));
+        write(op==TK_SHL || op==TK_AMP || op==TK_PIPE ? (wide(t)?".b64":".b32") : suffix(t));
         ch(' '); reg(r,compare?'p':bank(t)); comma(a.reg,a.type); comma(b.reg,b.type); finish();
         if (op==TK_STAR && floating(t)) product={r,a.reg,b.reg,begin,used};
         if (compare) {
@@ -1004,11 +1028,33 @@ struct Emitter : Cursor {
         bool readonly=take(TK_CONST);
         Type t=type();
         bool pointer=take(TK_STAR);
-        if (t==Void || (shared && (pointer || t>=I64)) || (t>=U8 && !pointer))
+        if (t==Void || (shared && (pointer || t>=I64)) || (t>=U8 && t!=U16 && !pointer))
             fail("unsupported variable type");
         unsigned id=identifier();
         if (!ok()) return;
         unsigned r=fresh();
+        // A full-width memcpy immediately after a scalar declaration
+        // initialises the value from its object representation.
+        if (!pointer && !shared && !readonly && t==UInt && take(TK_SEMI)) {
+            if (!match("std")) { fail("expected std::memcpy initialisation"); return; }
+            require(TK_COLON,"expected std::memcpy"); require(TK_COLON,"expected std::memcpy");
+            if (!match("memcpy")) { fail("expected std::memcpy"); return; }
+            require(TK_LPAREN,"expected '('"); require(TK_AMP,"expected destination address");
+            unsigned dest=identifier();
+            if (!ok() || !same(dest,id)) { fail("wrong memcpy destination"); return; }
+            require(TK_COMMA,"expected source"); require(TK_AMP,"expected source address");
+            unsigned src=identifier();
+            if (!ok()) return;
+            Variable* v=lookup(src);
+            if (!v || v->decl.space!=Scalar || width(v->decl.type)!=4) { fail("expected 32-bit memcpy source"); return; }
+            require(TK_COMMA,"expected size");
+            if (kind()!=TK_INT || ts.d_val[pos]!=4) { fail("expected four-byte memcpy"); return; }
+            ++pos;
+            require(TK_RPAREN,"expected ')'"); require(TK_SEMI,"expected ';'");
+            move(r,{UInt,v->reg});
+            bind({id,t,Scalar,false},r);
+            return;
+        }
         if (pointer) {
             require(TK_ASSIGN,"pointer alias requires initialization");
             unsigned base=identifier();
@@ -1099,7 +1145,7 @@ struct Emitter : Cursor {
         if (deref && v->decl.space!=Global) fail("expected a global pointer");
         unsigned ptr=v->decl.space==Scalar ? 0 : deref?v->reg:address(*v,depth);
         unsigned compound=take(TK_ADD_ASSIGN)?TK_PLUS:take(TK_SUB_ASSIGN)?TK_MINUS:
-                          take(TK_MUL_ASSIGN)?TK_STAR:take(TK_DIV_ASSIGN)?TK_SLASH:0;
+                          take(TK_OR_ASSIGN)?TK_PIPE:take(TK_MUL_ASSIGN)?TK_STAR:take(TK_DIV_ASSIGN)?TK_SLASH:0;
         Value lhs{};
         if (compound) {
             // Reuse the address so a subscript is evaluated only once.
@@ -1116,7 +1162,7 @@ struct Emitter : Cursor {
             comma(product.right,a.type); comma(lhs.reg,a.type); finish();
             product.end=0;
         } else if (compound) a=binary(compound,lhs,a);
-        a=convert(a,v->decl.type==U8 || v->decl.type==U16?UInt:v->decl.type);
+        a=convert(a,v->decl.type==U8 || (v->decl.type==U16 && v->decl.space!=Scalar)?UInt:v->decl.type);
         if (v->decl.type>=Half && a.type!=v->decl.type) fail("expected matching half store");
         require(TK_SEMI,"expected ';' after assignment");
         if (v->decl.space==Scalar) {
@@ -1227,7 +1273,9 @@ struct Emitter : Cursor {
             jump(test);
             mark(done);
             nvars=saved;
-        } else if (take(TK_DEC)) {
+        } else if (kind()==TK_INC || kind()==TK_DEC) {
+            bool inc=kind()==TK_INC;
+            ++pos;
             unsigned id=identifier();
             if (!ok()) return;
             Variable* v=lookup(id);
@@ -1236,7 +1284,8 @@ struct Emitter : Cursor {
             }
             require(TK_SEMI,"expected ';'");
             Type t=v->decl.type;
-            write("sub"); write(suffix(t)); ch(' '); reg(v->reg,bank(t)); comma(v->reg,t); write(", 1;\n");
+            write(inc?"add":"sub"); write(suffix(t)); ch(' '); reg(v->reg,bank(t)); comma(v->reg,t); write(", 1;\n");
+            if (t==U16) move(v->reg,convert({Int,v->reg},U16));
         } else if (take(TK_FOR)) {
             for_loop(depth);
         } else if (take(TK_IF)) {

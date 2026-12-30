@@ -14,6 +14,8 @@ GROUPS = {
         "scale_kernel": "llf",
         "add_kernel": "lll",
         "silu_kernel": "ll",
+        "to_f16_kernel": "lll",
+        "to_bf16_kernel": "lll",
     },
     "gr": {
         "down_silu": "lrf",
@@ -111,6 +113,8 @@ def compile_entries(compiler: str, include: Path, entries: list[Entry], folder: 
             flags.append("--device-only")
         else:
             flags.extend(f"--device-entry={name}" for name in GROUPS[group])
+        if group == "elementwise":
+            flags.extend(["--device-helper=f16_from_f32", "--device-helper=bf16_from_f32"])
         if group == "hy4":
             flags.append("-DHY4_CUDA=1")
         batches.setdefault(tuple(flags), []).append(entry)

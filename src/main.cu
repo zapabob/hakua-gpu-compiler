@@ -133,6 +133,7 @@ static void print_usage(FILE* fp) {
         "  --cxx-backend=host     Use installed C++ toolchain and vendor STL (-std=c++17/20/23)\n"
         "  .cpp, .cc, .cxx        Experimental C++ subset, one translation unit (Arch D)\n"
         "  --emit-host            Emit C++17 Driver API wrappers with embedded PTX (.launch.hpp)\n"
+        "  --device-helper=NAME   Inline a selected device function in named kernels\n"
         "  --device-entry=NAME    Extract a named global kernel (repeat for multiple entries)\n"
         "  --external-math        Use external GPU math functions for device code\n"
         "  --fp-literals=nvcc     with --fp-strict, round decimal float via double\n"
@@ -209,8 +210,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a=="--fp-strict") { opt.entries.strict=true; continue; }
         if (a=="--fp-contract=fast") { opt.entries.contract=true; continue; }
         if (a=="--external-math") { opt.entries.externalMath=true; continue; }
-        if (a.rfind("--device-entry=",0)==0) {
-            std::string id=a.substr(15);
+        if (a.rfind("--device-entry=",0)==0 || a.rfind("--device-helper=",0)==0) {
+            bool helper=a.rfind("--device-helper=",0)==0;
+            std::string id=a.substr(helper?16:15);
             if (id.empty() || id.size()>=sizeof(opt.entries.names[0]) || opt.entries.count>=16 ||
                 id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=std::string::npos) {
                 fprintf(stderr,"gpucc: invalid device entry name or too many entries\n");
@@ -218,6 +220,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             }
             for (unsigned j=0;j<opt.entries.count;++j)
                 if (id==opt.entries.names[j]) { fprintf(stderr,"gpucc: duplicate device entry\n"); return false; }
+            if (helper) opt.entries.helperMask |= 1u<<opt.entries.count;
             memcpy(opt.entries.names[opt.entries.count++],id.c_str(),id.size()+1);
             opt.device_only=true;
             if (!opt.ptx_sm) opt.ptx_sm=86;

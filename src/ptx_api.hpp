@@ -2,7 +2,7 @@
 #include "compiler_api.hpp"
 
 struct PtxEntries {
-    unsigned count;
+    unsigned count, helperMask;
     bool externalMath;
     bool strict;
     bool nvccLiterals;

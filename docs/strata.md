@@ -116,7 +116,7 @@ The hook passes the original `hy4_main.hip.cpp` and `ncx_sm120.cu` to
 gpucc with repeated `--device-entry=NAME` options. The GPU searches
 128 blocks of 128 threads per translation unit and emits one PTX slice
 per selected function. Named mode accepts up to 16 distinct non-template
-global definitions with self-contained bodies and supported intrinsics.
+kernels and explicitly selected device helpers in total.
 It skips unselected definitions and does not validate the entire file.
 
 Hy4 uses the architecture probe and top-64 log probabilities. NCX uses
@@ -200,13 +200,17 @@ two accumulation modes. It does not test an entire inference run.
 ## Elementwise kernels
 
 Set `-DGPUCC_STRATA_ELEMENTWISE=ON` in the unified build. GPUCC compiles
-four entries from `elementwise.cu`. The remaining kernels and host
+six entries from `elementwise.cu`. The remaining kernels and host
 launchers stay with NVCC. SiLU computes the exponential in binary64 via
 the CUDA device library and rounds the result of the division to binary32.
 Run `cmake --build <build> --target gpucc_elementwise_check -j1` to
 compare the Strata API with the original kernels on every visible GPU.
 The embedding test covers 1-, 2-, 4- and 8-bit packed values with and
-without offsets. All comparisons include guard elements after the array.
+without offsets. The FP16 and BF16 kernels inline the original
+`f16_from_f32` and `bf16_from_f32` definitions from Strata's headers.
+The test varies all 65,536 high words of binary32 with twelve low words
+covering rounding ties and adjacent values, including NaNs and subnormals.
+All comparisons include guard elements after the array.
 
 ## Build with GPUIR as well as GPUCC
 

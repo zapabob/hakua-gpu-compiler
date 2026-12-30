@@ -253,3 +253,32 @@ foreach(op IN ITEMS "mul.rn.f64" "add.rn.f64" "sub.rn.f64" "div.rn.f64"
 endforeach()
 file(WRITE "${input}" "__global__ void bad(const float* x){x[0]*=2.0f;}")
 reject("${input}" "assignment through a const-qualified name" --device-only)
+
+set(bit_helper [=[
+__host__ __device__ inline uint16_t bits(float x) {
+  uint32_t u;
+  std::memcpy(&u,&x,4);
+  u |= 64u;
+  uint16_t h=(uint16_t)(u >> 16 | u & 1u);
+  ++h;
+  return h;
+}
+__global__ void pack(float* src,uint16_t* dst) { dst[0]=bits(src[0]); }
+__global__ void unselected() { unsupported(); }
+]=])
+file(WRITE "${input}" "${bit_helper}")
+reject("${input}" "requested device entry not found" --device-entry=pack --device-helper=missing)
+reject("${input}" "expected at least one named kernel" --device-helper=bits)
+execute_process(COMMAND "${compiler}" --device-entry=pack --device-helper=bits "${input}" -o "${ptx}"
+                RESULT_VARIABLE rc TIMEOUT 60)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "named inline helper failed")
+endif()
+file(READ "${ptx}" result)
+if(NOT result MATCHES "[.]entry pack" OR result MATCHES "unselected|call "
+   OR NOT result MATCHES "or[.]b32" OR NOT result MATCHES "st[.]global[.]u16")
+  message(FATAL_ERROR "unexpected selected helper PTX")
+endif()
+string(REPLACE "&x,4" "&x,8" bad_copy "${bit_helper}")
+file(WRITE "${input}" "${bad_copy}")
+reject("${input}" "expected four-byte memcpy" --device-helper=bits --device-entry=pack)

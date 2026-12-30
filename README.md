@@ -73,7 +73,7 @@ The [Strata guide](docs/strata.md) explains how to use gpucc without editing the
 | `GPUCC_STRATA_NORM=ON` | Two weighted RMSNorm specialisations |
 | `GPUCC_STRATA_GDN=ON` | All five Gated DeltaNet preprocessing kernels |
 | `GPUCC_STRATA_GR=ON` | GR post-processing, including both fused and separate rounding in the gated reduction |
-| `GPUCC_STRATA_ELEMENTWISE=ON` | Packed embedding lookup, in-place scaling, addition and SiLU |
+| `GPUCC_STRATA_ELEMENTWISE=ON` | Packed embedding lookup, in-place scaling, addition, SiLU and conversion from FP32 to FP16 and BF16 |
 | `GPUCC_STRATA_ENTRIES=ON` | Two Hy4 kernels and five NCX kernels from the original mixed source files |
 
 The last option separates the seven kernel bodies from the large host files. Editing a body without changing its declaration lets Ninja reuse the host object. MSVC and NVCC still compile the remaining code. A clean Strata build can take considerably longer than an incremental one.
@@ -154,7 +154,7 @@ CUDA の単精度・倍精度演算では、`--fp-strict` で最近接偶数丸�
 | `GPUCC_STRATA_NORM=ON` | 重み付き RMSNorm の特殊化 2 種類 |
 | `GPUCC_STRATA_GDN=ON` | Gated DeltaNet 前処理の全 5 カーネル |
 | `GPUCC_STRATA_GR=ON` | GR 後処理の 5 エントリー。ゲート付き集約の融合演算と個別丸めの両方に対応 |
-| `GPUCC_STRATA_ELEMENTWISE=ON` | パックされた埋め込みの展開、スケーリング、加算、SiLU |
+| `GPUCC_STRATA_ELEMENTWISE=ON` | パックされた埋め込みの展開、スケーリング、加算、SiLU、FP32 から FP16・BF16 への変換 |
 | `GPUCC_STRATA_ENTRIES=ON` | 元の Hy4 ファイルから 2 本、NCX ファイルから 5 本のカーネル |
 
 最後の設定では、カーネル 7 本の本体を大きなホストファイルから分離します。宣言を変えずに本体だけを編集した場合、Ninja はホスト側のオブジェクトを再利用できます。残りの処理には MSVC と NVCC を使うため、初回は差分ビルドより時間がかかります。

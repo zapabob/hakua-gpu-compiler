@@ -16,6 +16,13 @@ To compile just selected kernels from a mixed CUDA file use
 This implies `--device-only`, also accepts `.hip.cpp` containing CUDA code
 and emits kernels in argument order. Missing and duplicate definitions fail.
 Only the selected definitions and recognized intrinsics are compiled.
+Use `--device-helper=convert_bits` alongside `--device-entry=pack` to
+select a scalar-returning `__device__` function from the same preprocessed
+input, including headers. The GPU indexes helpers before kernels and
+inlines their calls. List helper dependencies before their callers.
+The combined limit is 16 names, with at least one kernel. Named helper
+lookup supports a single-token return type and an optional `inline` or
+`__forceinline__` qualifier after `__device__`.
 See [the Strata integration](strata.md) for examples and limits.
 
 For multiple `.cu` sources, pass `--outdir <dir>`. The GPU indexes definitions
@@ -67,7 +74,7 @@ Supported kernel parameters additionally include signed `long long` scalars
 and `uint8_t*` or `uint16_t*` global pointers. Narrow loads promote to `int`.
 A local pointer may alias a compatible global pointer plus an element offset.
 Kernels can use literal `constexpr int` namespace constants, signed 64-bit
-index arithmetic, unsigned 64-bit `std::size_t`, integer shifts and bitwise AND, scalar casts and `+=`,
+index arithmetic, unsigned 64-bit `std::size_t`, integer shifts, bitwise AND and OR, scalar casts and `+=`,
 and `__half2float(__ushort_as_half(bits))`. Shared arrays and device helpers also support `double`, but exclude 64-bit integers.
 
 For a `template<int N> __global__ void k(...)` definition the GPU indexes
@@ -78,6 +85,11 @@ The launch is used to select the specialization only. Signed nonnegative
 `>>=` loop updates and `rsqrtf` lowered to `rsqrt.approx.f32`. It does
 not implement type parameters, arbitrary constant expressions or device
 helper templates.
+
+For bit conversions, `uint16_t` locals and helper returns truncate to the
+low 16 bits and promote to `int` in expressions. The specific initialisation
+pattern `uint32_t u; std::memcpy(&u, &x, 4);` copies the representation
+of a 32-bit scalar into a register. General memory copies are unsupported.
 
 With `--device-only`, a single `bool` parameter accepts literal launches
 such as `k<true><<<...>>>(...)` and `k<false><<<...>>>(...)`. The GPU emits

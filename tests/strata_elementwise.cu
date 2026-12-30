@@ -1,11 +1,15 @@
 // Compare the actual Strata bodies with GPUCC inline PTX, including tail lanes.
 #include "elementwise.cuh"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/bf16_bits.hpp"
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
 #include <initializer_list>
 namespace reference {
+using strata::kernels::f16_from_f32;
+using strata::kernels::bf16_from_f32;
 #include "elementwise.reference.cuh"
 }
 
@@ -21,6 +25,49 @@ static int compare(const char* label,const float* got,const float* ref,int n) {
     }
     std::printf("%s mismatch=%d/%d\n",label,bad,n);
     return bad;
+}
+
+static int verify_conversions(cudaStream_t stream) {
+    // Sweep all sign/exponent/high-mantissa combinations at ties and
+    // adjacent values for both target formats. Include a partial block.
+    constexpr uint32_t low[]={0,1,0xfff,0x1000,0x1001,0x2fff,0x3000,0x3001,
+                              0x7fff,0x8000,0x8001,0xffff};
+    constexpr int n=65536*(sizeof(low)/sizeof(*low))+3, capacity=n+256;
+    float* input;
+    uint16_t *got,*expected;
+    CHECK(cudaMallocManaged(&input,capacity*sizeof(float)));
+    CHECK(cudaMallocManaged(&got,capacity*sizeof(uint16_t)));
+    CHECK(cudaMallocManaged(&expected,capacity*sizeof(uint16_t)));
+    for (unsigned i=0;i<capacity;++i) {
+        uint32_t bits=(i<<16)|low[(i>>16)%(sizeof(low)/sizeof(*low))];
+        std::memcpy(input+i,&bits,sizeof(bits));
+    }
+    int bad=0;
+    for (bool bf : {false,true}) {
+        std::fill_n(got,capacity,0x55aa);
+        std::fill_n(expected,capacity,0x55aa);
+        if (bf) {
+            strata::kernels::f32_to_bf16_bulk(input,got,n,stream);
+            reference::to_bf16_kernel<<<(n+255)/256,256,0,stream>>>(input,expected,n);
+        } else {
+            strata::kernels::f32_to_f16_bulk(input,got,n,stream);
+            reference::to_f16_kernel<<<(n+255)/256,256,0,stream>>>(input,expected,n);
+        }
+        CHECK(cudaGetLastError());
+        CHECK(cudaStreamSynchronize(stream));
+        int errors=0;
+        for (int i=0;i<capacity;++i) {
+            if (got[i]==expected[i] && (i<n || got[i]==0x55aa)) continue;
+            if (!errors) std::fprintf(stderr,"index=%d gpucc=%04x nvcc=%04x\n",i,got[i],expected[i]);
+            ++errors;
+        }
+        std::printf("%s mismatch=%d/%d\n",bf?"bf16":"fp16",errors,capacity);
+        bad+=errors;
+    }
+    CHECK(cudaFree(input));
+    CHECK(cudaFree(got));
+    CHECK(cudaFree(expected));
+    return bad!=0;
 }
 
 static int verify(int device) {
@@ -75,6 +122,7 @@ static int verify(int device) {
     CHECK(cudaGetLastError());
     CHECK(cudaStreamSynchronize(stream));
     bad+=compare("silu",out,ref,size);
+    bad+=verify_conversions(stream);
     CHECK(cudaFree(codes));
     CHECK(cudaStreamDestroy(stream));
     CHECK(cudaFree(buf));
