@@ -1,0 +1,10 @@
+Hakua GPU Compiler
+Copyright 2026 Hakua GPU Compiler contributors
+
+This distribution includes code derived from kklemon/gpucc.
+Copyright (c) 2026 gpucc contributors
+The original MIT licence is reproduced in LICENSE-MIT.
+
+The README banner incorporates the cat-eared Hakua artwork from
+zapabob/Strata, docs/media/hakua-v0134a-nekomimi-release.jpg.
+The software licence does not grant additional rights to that artwork.
