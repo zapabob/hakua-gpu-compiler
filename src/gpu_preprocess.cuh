@@ -6130,33 +6130,47 @@ __global__ void k_vfs_predecode_dirs(
     }
 }
 
-// Parse CLI -D predefs into shared VfsMacroDef pool (single thread, <0.05ms)
+// Assign contiguous byte ranges to lanes, then parse one line per lane.
+// Pool offsets are atomic, but installation must follow command-line order.
+static constexpr unsigned PP_PREDEF_THREADS = 128;
 __global__ void k_vfs_parse_predefs(
     const char* __restrict__ d_predefs, uint32_t predefs_len,
     VfsMacroDef* __restrict__ d_defs, uint32_t* d_num_defs, uint32_t max_defs,
     VfsMacroParam* __restrict__ d_params, uint32_t* d_num_params, uint32_t max_params,
     char* __restrict__ d_text, uint32_t* d_text_used, uint32_t max_text,
     uint32_t* __restrict__ d_global_macro_bloom,
-    uint32_t* __restrict__ d_predef_ids, uint32_t* d_num_predefs, uint32_t max_predefs)
+    uint32_t* __restrict__ d_predef_ids, uint32_t* d_num_predefs)
 {
-    uint32_t cnt = 0;
-    uint32_t p = 0;
-    while (p < predefs_len) {
-        uint32_t ls = p;
-        while (p < predefs_len && d_predefs[p] != '\n') p++;
-        uint32_t le = p;
-        if (p < predefs_len) p++;
+    using Scan = cub::BlockScan<uint32_t, PP_PREDEF_THREADS>;
+    __shared__ Scan::TempStorage scratch;
+    __shared__ uint32_t starts[GPUCC_MAX_PREDEFS];
+    const uint32_t span = (predefs_len + blockDim.x - 1) / blockDim.x;
+    const uint32_t begin = threadIdx.x * span;
+    const uint32_t end = min(begin + span, predefs_len);
+    uint32_t lines = 0;
+    for (uint32_t p = begin; p < end; ++p)
+        lines += (p == 0 || d_predefs[p-1] == '\n');
+    uint32_t base, total;
+    Scan(scratch).ExclusiveSum(lines, base, total);
+    // HostVfs emits a trailing newline and checks the line count before upload.
+    for (uint32_t p = begin; p < end; ++p)
+        if (p == 0 || d_predefs[p-1] == '\n') starts[base++] = p;
+    __syncthreads();
+    if (!threadIdx.x) *d_num_predefs = total;
+    for (uint32_t i = threadIdx.x; i < total; i += blockDim.x) {
+        const uint32_t ls = starts[i];
+        const uint32_t le = (i+1 < total ? starts[i+1] : predefs_len) - 1;
+        uint32_t id = UINT32_MAX;
         if (le - ls > 8 && dev_streq_cstr(d_predefs + ls, 8, "#define ")) {
-            uint32_t id = vfs_parse_define_shared(
+            id = vfs_parse_define_shared(
                 d_predefs + ls + 8, le - ls - 8,
                 d_defs, d_num_defs, max_defs,
                 d_params, d_num_params, max_params,
                 d_text, d_text_used, max_text,
                 d_global_macro_bloom);
-            if (id != UINT32_MAX && cnt < max_predefs) d_predef_ids[cnt++] = id;
         }
+        d_predef_ids[i] = id;
     }
-    *d_num_predefs = cnt;
 }
 
 // Classify VMD_SIMPLE_LIT, VMD_HAS_HASH, VMD_FUNC_NO_RESCAN, VMD_FUNC_CONST, VMD_PASTE_SUFFIX + heavy macro Bloom + VfsNrSeg templates!
@@ -7282,7 +7296,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
 
     if (is_template_build) {
         for (uint32_t i = 0; i < num_predefs; i++) {
-            pp_install_macro_def(st, sh, d_predef_ids[i]);
+            if (d_predef_ids[i] != UINT32_MAX) pp_install_macro_def(st, sh, d_predef_ids[i]);
         }
         for (int fi = (int)vfs.num_force_inc - 1; fi >= 0; fi--) {
             if (vfs.force_inc_fids[fi] >= 0) push_file(vfs.force_inc_fids[fi]);
@@ -11547,6 +11561,7 @@ struct GpuPpCache {
     uint32_t tmpl_hash_cap = 0;
     uint32_t tmpl_once_words = 0;
     uint32_t tmpl_pp_len = 0;
+    PpDevBuf vfs_scan, vfs_keys, vfs_owners;
     PpDevBuf dirs, fdir_s, fdir_e, fbase_nl, file_pure_guard, chunk_st, chunk_nl;
     PpDevBuf gap_sub_cnt, gap_sub_off, vfs_subchunks;
     PpDevBuf gtile_cnt, gtile_off, gtile_desc, gtile_scan, gtile_pbal, ggap_meta, gtile_ccnt, gtile_coff, gtile_cuts, gflat_cuts;
@@ -11592,6 +11607,7 @@ struct GpuPpCache {
     void release_all() {
         cached_vfs_data = nullptr;
         dirs.release(); fdir_s.release(); fdir_e.release(); fbase_nl.release(); file_pure_guard.release();
+        vfs_scan.release(); vfs_keys.release(); vfs_owners.release();
         chunk_st.release(); chunk_nl.release();
         gap_sub_cnt.release(); gap_sub_off.release(); vfs_subchunks.release();
         gtile_cnt.release(); gtile_off.release(); gtile_desc.release(); gtile_scan.release();
@@ -11651,15 +11667,16 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     uint32_t vchunks = (vn + VFS_DFA_CHUNK - 1) / VFS_DFA_CHUNK;
     if (vchunks < 1) vchunks = 1;
 
-    uint64_t *d_vdfa = nullptr, *d_vdfa_pre = nullptr;
-    uint32_t *d_vnl = nullptr, *d_vdcnt = nullptr, *d_vdoff = nullptr;
+    // Reuse scan storage across waves and --next jobs. Put 64-bit arrays
+    // first so the three trailing uint32_t arrays need no padding.
+    size_t words = 4ull * vchunks + 3ull * (vchunks + 1);
+    auto* d_vdfa = C.vfs_scan.ensure<uint64_t>((words + 1) / 2);
+    auto* d_vdfa_pre = d_vdfa + vchunks;
+    auto* d_vnl = reinterpret_cast<uint32_t*>(d_vdfa_pre + vchunks);
+    auto* d_vdcnt = d_vnl + vchunks + 1;
+    auto* d_vdoff = d_vdcnt + vchunks + 1;
     uint32_t *d_vnl_pre = C.chunk_nl.ensure<uint32_t>(vchunks + 1);
     uint8_t  *d_chunk_st = C.chunk_st.ensure<uint8_t>(vchunks + 1);
-    CUDA_CHECK(cudaMalloc(&d_vdfa,     sizeof(uint64_t) * vchunks));
-    CUDA_CHECK(cudaMalloc(&d_vdfa_pre, sizeof(uint64_t) * vchunks));
-    CUDA_CHECK(cudaMalloc(&d_vnl,      sizeof(uint32_t) * (vchunks + 1)));
-    CUDA_CHECK(cudaMalloc(&d_vdcnt,    sizeof(uint32_t) * (vchunks + 1)));
-    CUDA_CHECK(cudaMalloc(&d_vdoff,    sizeof(uint32_t) * (vchunks + 1)));
     CUDA_CHECK(cudaMemset(d_vnl + vchunks, 0, sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_vdcnt + vchunks, 0, sizeof(uint32_t)));
 
@@ -11687,10 +11704,8 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     uint32_t* d_fbase_nl = C.fbase_nl.ensure<uint32_t>(vfs.num_files + 1);
     uint8_t*  d_pure_g  = C.file_pure_guard.ensure<uint8_t>(vfs.num_files + 1);
 
-    uint32_t* d_dir_keys = nullptr;
-    int32_t*  d_owner_fid = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_dir_keys,  sizeof(uint32_t) * (total_dirs + 1)));
-    CUDA_CHECK(cudaMalloc(&d_owner_fid, sizeof(int32_t)  * (total_dirs + 1)));
+    auto* d_dir_keys = C.vfs_keys.ensure<uint32_t>(total_dirs + 1);
+    auto* d_owner_fid = C.vfs_owners.ensure<int32_t>(total_dirs + 1);
     CUDA_CHECK(cudaMemset(d_owner_fid, 0xFF, sizeof(int32_t) * (total_dirs + 1)));
 
     k_vfs_dir_emit<<<vgrid, 256>>>(vfs.d_data, vn, d_vdfa_pre, d_vnl_pre, d_vdcnt, d_vdoff, vchunks, d_dirs, d_dir_keys);
@@ -11703,11 +11718,9 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     }
     if (tr0) cudaEventRecord(p0e[1]);
 
-    cudaFree(d_vdfa); cudaFree(d_vdfa_pre); cudaFree(d_vnl);
-    cudaFree(d_vdcnt); cudaFree(d_vdoff); cudaFree(d_dir_keys);
 
     // Build shared immutable VfsMacroDef pool + global Bloom filters!
-    uint32_t max_defs   = total_dirs + 2048u;
+    uint32_t max_defs   = total_dirs + GPUCC_MAX_PREDEFS;
     uint32_t max_params = max_defs * 2u + 4096u;
     uint32_t max_text   = vfs.data_size + vfs.predefs_len + 65536u;
     if (max_text < 4 * 1024 * 1024u) max_text = 4 * 1024 * 1024u;
@@ -11719,7 +11732,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     uint32_t*      d_ubloom = C.undef_bloom.ensure<uint32_t>(PP_UBLOOM_WORDS);
     uint32_t*      d_hbloom  = C.heavy_bloom.ensure<uint32_t>(PP_HBLOOM_WORDS);
     uint32_t*      d_shbloom = C.sheavy_bloom.ensure<uint32_t>(PP_HBLOOM_WORDS);
-    uint32_t*      d_pids    = C.predef_ids.ensure<uint32_t>(2048);
+    uint32_t*      d_pids    = C.predef_ids.ensure<uint32_t>(GPUCC_MAX_PREDEFS);
     uint32_t*      d_cnts    = C.counters.ensure<uint32_t>(16); // [0]=ndefs,[1]=nparams,[2]=txt,[3]=npdefs,[4]=tmpl_nc
     CUDA_CHECK(cudaMemset(d_gbloom,  0, PP_GBLOOM_WORDS * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_ubloom,  0, PP_UBLOOM_WORDS * sizeof(uint32_t)));
@@ -11736,12 +11749,12 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
             d_gbloom, d_ubloom);
     }
 
-    k_vfs_parse_predefs<<<1, 1>>>(
+    k_vfs_parse_predefs<<<1, PP_PREDEF_THREADS>>>(
         vfs.d_predefs, vfs.predefs_len,
         d_defs, d_cnts + 0, max_defs,
         d_params, d_cnts + 1, max_params,
         d_text, d_cnts + 2, max_text,
-        d_gbloom, d_pids, d_cnts + 3, 2048);
+        d_gbloom, d_pids, d_cnts + 3);
 
     uint32_t h_cnts[4] = {};
     CUDA_CHECK(cudaMemcpy(h_cnts, d_cnts, sizeof(uint32_t) * 4, cudaMemcpyDeviceToHost));
@@ -11948,7 +11961,6 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
             CUDA_CHECK(cudaMemcpy(&h_folded, d_cnts + 14, sizeof(uint32_t), cudaMemcpyDeviceToHost));
         }
     }
-    cudaFree(d_owner_fid);
     cudaFree(d_tmpl_fids);
     cudaFree(d_reinc_tmpl);
 

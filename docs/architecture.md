@@ -15,6 +15,13 @@ For large multi-file builds (`--batch-size N`), the VFS stays resident in VRAM a
 ## 2. Shared GPU Frontend (`src/frontend.cu`)
 
 ### GPU Preprocessor (`src/gpu_preprocess.cuh`)
+- A block of 128 threads indexes the lines containing built-in and
+  command-line macro definitions. A block prefix sum assigns each line
+  a position in source order. Threads parse definitions concurrently,
+  then the template builder installs them in order so the last definition
+  wins. The host rejects more than 2,048 lines including built-ins before
+  upload. The VFS scan and directive mapping buffers retain their peak
+  capacity across `--next` jobs until the frontend cache is released.
 - The C, C++ and CUDA paths share the directive index. Each warp reads
   one 256-byte chunk, eight consecutive bytes per lane. An ordered tree
   combines lexical transitions and counts newlines. The global prefix

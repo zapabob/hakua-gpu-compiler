@@ -52,3 +52,31 @@ file(WRITE seq_directives.c "${prefix}int main(void){return (${sum})==32640 ? 42
 run(0 "${compiler}" -c seq_directives.c -o seq_directives.obj)
 run(0 link /nologo /subsystem:console /defaultlib:libcmt seq_directives.obj)
 run(42 ./seq_directives.exe)
+
+# More definitions than GPU lanes. Atomic macro-pool allocation must not
+# change which redefinition wins or leak values between resident jobs.
+set(defs -DVALUE=1)
+foreach(i RANGE 0 383)
+  list(APPEND defs "-DP${i}=${i}")
+endforeach()
+file(WRITE seq_predefs.c
+  "#if P127 != 127 || P128 != 128 || P255 != 255 || P383 != 383\n#error lost a predefined macro\n#endif\n"
+  "int main(void){return INC(VALUE)+P1-P0;}\n")
+run(0 "${compiler}" -c ${defs} "-DINC(x)=((x)+1)" -DVALUE=40 seq_predefs.c -o seq_many.obj
+  --next -c ${defs} "-DINC(x)=((x)+1)" -DVALUE=15 seq_predefs.c -o seq_changed.obj)
+foreach(name IN ITEMS seq_many seq_changed)
+  run(0 link /nologo /subsystem:console /defaultlib:libcmt ${name}.obj)
+endforeach()
+run(42 ./seq_many.exe)
+run(17 ./seq_changed.exe)
+
+set(overflow)
+foreach(i RANGE 1 2049)
+  list(APPEND overflow -DX)
+endforeach()
+file(WRITE seq_excess.obj "preserve")
+run(1 "${compiler}" -c ${overflow} seq_input.c -o seq_excess.obj)
+file(READ seq_excess.obj guard)
+if(NOT log MATCHES "too many predefined macro lines" OR NOT guard STREQUAL "preserve")
+  message(FATAL_ERROR "predefinition overflow was not rejected before writing output")
+endif()

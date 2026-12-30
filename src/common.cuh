@@ -361,6 +361,8 @@ struct VfsLookupSlot {
     int32_t  file_id;       // -1 if empty
 };
 
+constexpr uint32_t GPUCC_MAX_PREDEFS = 2048;
+
 struct GpuVfs {
     char*          d_data;          // all unique file contents concatenated
     uint32_t       data_size;

@@ -1919,6 +1919,12 @@ struct HostVfsBuilder {
                 pd.append(def.data() + eq + 1, def.size() - eq - 1); pd.push_back('\n');
             }
         }
+        // The device indexes one slot per line, including built-in definitions.
+        if (std::count(pd.begin(), pd.end(), '\n') > GPUCC_MAX_PREDEFS) {
+            fprintf(stderr, "gpucc: too many predefined macro lines (limit %u including built-ins)\n",
+                    GPUCC_MAX_PREDEFS);
+            return {};
+        }
         predefs = std::move(pd);
 
         paths_buf.reserve(tu_paths.size() >= 256 ? (1024 * 1024) : (128 * 1024));
