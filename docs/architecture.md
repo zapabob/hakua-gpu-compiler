@@ -15,6 +15,14 @@ For large multi-file builds (`--batch-size N`), the VFS stays resident in VRAM a
 ## 2. Shared GPU Frontend (`src/frontend.cu`)
 
 ### GPU Preprocessor (`src/gpu_preprocess.cuh`)
+- The C, C++ and CUDA paths share the directive index. Each warp reads
+  one 256-byte chunk, eight consecutive bytes per lane. An ordered tree
+  combines lexical transitions and counts newlines. The global prefix
+  scan supplies the state at each chunk boundary. A warp vote skips
+  chunks without a `#`. For the rest, a prefix scan within the warp
+  reconstructs the state before each word, so a comment or string can
+  span words and chunks. Empty lanes contribute the identity transition.
+  Directive counting and emission share the line-start check.
 - **Pass 0 / 0.5 (once per VFS)**: Indexes `#` directives across all VFS files using the 9-state lexical DFA, builds a shared immutable macro pool (`VfsMacroDef`), snapshots CLI `-D` / `-include` state, and folds template-constant `#if`/`#ifdef` guards (such as Linux `IS_ENABLED(CONFIG_*)`).
 - **Automatic Multi-PCH (`K` up to 20)**: Identifies shared header closures across translation units (including Linux TUs with `#define pr_fmt`), preprocesses and declaration-parses them once, and clones their state into matching TUs.
 - **Pass 1 & Pass 2**: Work-stealing directive skeleton with per-TU Bloom filters and 1-bit include-guard skips, followed by a 2-phase expander backed by a lock-free 2-way header expansion cache in VRAM.

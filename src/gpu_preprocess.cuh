@@ -5557,56 +5557,73 @@ __device__ __noinline__ void pp_strip_comments_and_splice(
 // ============================================================
 // Pass 0 Kernels (Run ONCE per invocation across entire VFS!)
 // ============================================================
-// Coalesced 16KB SMEM DFA reduction (64 threads x 256B = 16KB/block, idempotent default skip!)
+// A warp owns one VFS chunk. Each lane reads one contiguous word. Keep
+// inactive tail lanes in the shuffle tree with identity transitions.
+static constexpr uint32_t VFS_WARPS_PER_BLOCK = 4;
+static_assert(VFS_DFA_CHUNK == 32 * sizeof(uint64_t));
+
+struct VfsWord {
+    uint64_t bytes;
+    unsigned length;
+
+    __device__ unsigned char at(unsigned i) const {
+        return static_cast<unsigned char>(bytes >> (8*i));
+    }
+    __device__ uint64_t transition() const {
+        DfaComposeOp compose;
+        uint64_t t = DFA_IDENTITY;
+        #pragma unroll
+        for (unsigned i=0; i<8; ++i)
+            if (i<length) t=compose(t,dfa_char_trans(at(i)));
+        return t;
+    }
+};
+
+__device__ __forceinline__ VfsWord vfs_word(const char* data, unsigned n, unsigned offset) {
+    if (offset>=n) return {0,0};
+    if (n-offset>=8) return {*reinterpret_cast<const uint64_t*>(data+offset),8};
+    uint64_t bytes=0;
+    for (unsigned i=0; i<n-offset; ++i)
+        bytes |= uint64_t(static_cast<unsigned char>(data[offset+i])) << (8*i);
+    return {bytes,n-offset};
+}
+
 __global__ void k_vfs_dfa_reduce(
     const char* __restrict__ data, uint32_t n,
     uint64_t* __restrict__ chunk_trans,
     uint32_t* __restrict__ chunk_nl,
     uint32_t num_chunks)
 {
-    __shared__ uint32_t s_buf[4096]; // 16 KB = 64 * 256 bytes
-    uint32_t block_byte0 = (blockIdx.x * 64u) * VFS_DFA_CHUNK;
-    uint32_t rem = (block_byte0 < n) ? (n - block_byte0) : 0u;
-    if (rem > 16384u) rem = 16384u;
-    uint32_t full_words = rem >> 2;
-    const uint32_t* src32 = (const uint32_t*)(data + block_byte0);
-    for (uint32_t w = threadIdx.x; w < full_words; w += 64u) {
-        s_buf[w] = src32[w];
+    unsigned cid = blockIdx.x * VFS_WARPS_PER_BLOCK + threadIdx.x/32;
+    if (cid>=num_chunks) return;
+    unsigned lane=threadIdx.x%32;
+    VfsWord word=vfs_word(data,n,cid*VFS_DFA_CHUNK+lane*8);
+    uint64_t t=word.transition();
+    unsigned nl=0;
+    #pragma unroll
+    for (unsigned i=0; i<8; ++i) nl+=word.at(i)=='\n';
+    // DFA composition is associative but order matters. Combine adjacent
+    // runs, keeping the leftmost lane of each pair as its representative.
+    DfaComposeOp compose;
+    #pragma unroll
+    for (unsigned step=1; step<32; step*=2) {
+        t=compose(t,__shfl_down_sync(0xffffffffu,t,step));
+        nl+=__shfl_down_sync(0xffffffffu,nl,step);
     }
-    if (threadIdx.x == 0 && (rem & 3u)) {
-        uint32_t tail = 0;
-        uint32_t base = full_words << 2;
-        for (uint32_t k = 0; k < (rem & 3u); k++) {
-            tail |= ((uint32_t)(unsigned char)data[block_byte0 + base + k]) << (k * 8u);
-        }
-        s_buf[full_words] = tail;
+    if (!lane) {
+        chunk_trans[cid]=t;
+        chunk_nl[cid]=nl;
     }
-    __syncthreads();
+}
 
-    uint32_t cid = blockIdx.x * 64u + threadIdx.x;
-    if (cid >= num_chunks) return;
-    uint32_t s = cid * VFS_DFA_CHUNK;
-    uint32_t len = (s + VFS_DFA_CHUNK <= n) ? VFS_DFA_CHUNK : (n - s);
-    const unsigned char* chunk = (const unsigned char*)s_buf + threadIdx.x * VFS_DFA_CHUNK;
-    DfaComposeOp op;
-    uint64_t acc = DFA_IDENTITY;
-    uint32_t nl = 0;
-    bool prev_def = false;
-    for (uint32_t i = 0; i < len; i++) {
-        unsigned char c = chunk[i];
-        if (c > '\\' || (c != '/' && c != '*' && c != '"' && c != '\'' && c != '\\' && c != '\n' && c != '\0')) {
-            if (!prev_def) {
-                acc = op(acc, dfa_char_trans(c));
-                prev_def = true;
-            }
-        } else {
-            acc = op(acc, dfa_char_trans(c));
-            prev_def = false;
-            if (c == '\n') nl++;
-        }
+__device__ __forceinline__ bool vfs_directive_start(const char* data, unsigned& pos) {
+    while (pos>0) {
+        char prev=data[pos-1];
+        if (prev=='\n' || prev=='\0') break;
+        if (prev!=' ' && prev!='\t') return false;
+        --pos;
     }
-    chunk_trans[cid] = acc;
-    chunk_nl[cid] = nl;
+    return !(pos>=2 && data[pos-1]=='\n' && data[pos-2]=='\\');
 }
 
 __device__ __forceinline__ uint32_t vfs_scan_chunk_dirs(
@@ -5627,16 +5644,8 @@ __device__ __forceinline__ uint32_t vfs_scan_chunk_dirs(
     for (uint32_t i = s; i < e; i++) {
         unsigned char c = (unsigned char)data[i];
         if (c == '#' && st == S_CODE) {
-            uint32_t ls = i;
-            bool ok = true;
-            while (ls > 0) {
-                char prev = data[ls - 1];
-                if (prev == '\n' || prev == '\0') break;
-                if (prev != ' ' && prev != '\t') { ok = false; break; }
-                ls--;
-            }
-            if (ok && ls >= 2 && data[ls - 1] == '\n' && data[ls - 2] == '\\') ok = false;
-            if (ok) {
+            uint32_t ls=i;
+            if (vfs_directive_start(data,ls)) {
                 if (emit) {
                     uint32_t end_p = i + 1;
                     uint32_t end_nl = nl;
@@ -5696,69 +5705,46 @@ __device__ __forceinline__ uint32_t vfs_scan_chunk_dirs(
 __global__ void k_vfs_dir_count(
     const char* __restrict__ data, uint32_t n,
     const uint64_t* __restrict__ chunk_dfa_pre,
-    const uint32_t* __restrict__ chunk_nl_pre,
     uint32_t* __restrict__ chunk_dcnt,
     uint8_t* __restrict__ chunk_st_out,
     uint32_t num_chunks)
 {
-    __shared__ uint32_t s_buf[4096]; // 16 KB = 64 * 256 bytes
-    uint32_t block_byte0 = (blockIdx.x * 64u) * VFS_DFA_CHUNK;
-    uint32_t rem = (block_byte0 < n) ? (n - block_byte0) : 0u;
-    if (rem > 16384u) rem = 16384u;
-    uint32_t full_words = rem >> 2;
-    const uint32_t* src32 = (const uint32_t*)(data + block_byte0);
-    for (uint32_t w = threadIdx.x; w < full_words; w += 64u) {
-        s_buf[w] = src32[w];
+    unsigned cid=blockIdx.x*VFS_WARPS_PER_BLOCK+threadIdx.x/32;
+    if (cid>=num_chunks) return;
+    unsigned lane=threadIdx.x%32;
+    uint8_t st=dfa_apply(chunk_dfa_pre[cid],S_CODE);
+    if (!lane) chunk_st_out[cid]=st;
+    unsigned offset=cid*VFS_DFA_CHUNK+lane*8;
+    VfsWord word=vfs_word(data,n,offset);
+    uint64_t x=word.bytes ^ 0x2323232323232323ULL;
+    bool candidate=((x-0x0101010101010101ULL) & ~x & 0x8080808080808080ULL)!=0;
+    if (!__any_sync(0xffffffffu,candidate)) {
+        if (!lane) chunk_dcnt[cid]=0;
+        return;
     }
-    if (threadIdx.x == 0 && (rem & 3u)) {
-        uint32_t tail = 0;
-        uint32_t base = full_words << 2;
-        for (uint32_t k = 0; k < (rem & 3u); k++) {
-            tail |= ((uint32_t)(unsigned char)data[block_byte0 + base + k]) << (k * 8u);
-        }
-        s_buf[full_words] = tail;
+    // Recover the entry state of each candidate word from the prefix of
+    // earlier words. A '#' inside a comment or literal is not a directive.
+    uint64_t t=word.transition();
+    DfaComposeOp compose;
+    #pragma unroll
+    for (unsigned step=1; step<32; step*=2) {
+        uint64_t left=__shfl_up_sync(0xffffffffu,t,step);
+        if (lane>=step) t=compose(left,t);
     }
-    __syncthreads();
-
-    uint32_t cid = blockIdx.x * 64u + threadIdx.x;
-    if (cid >= num_chunks) return;
-    uint8_t st = dfa_apply(chunk_dfa_pre[cid], S_CODE);
-    chunk_st_out[cid] = st;
-
-    uint32_t s = cid * VFS_DFA_CHUNK;
-    uint32_t len = (s + VFS_DFA_CHUNK <= n) ? VFS_DFA_CHUNK : (n - s);
-    // 8-byte SWAR quick-reject: ~95% of 256-byte chunks contain ZERO '#' bytes -> 0 DFA work!
-    if (len == VFS_DFA_CHUNK) {
-        const uint64_t* w64 = (const uint64_t*)(s_buf + threadIdx.x * 64u);
-        uint64_t has_h = 0ULL;
-        for (uint32_t k = 0; k < 32u; k++) {
-            uint64_t x = w64[k] ^ 0x2323232323232323ULL; // '#'
-            has_h |= (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
-        }
-        if (has_h == 0ULL) {
-            chunk_dcnt[cid] = 0u;
-            return;
+    uint64_t before=__shfl_up_sync(0xffffffffu,t,1);
+    if (lane) st=dfa_apply(before,st);
+    unsigned count=0;
+    if (candidate) {
+        for (unsigned i=0; i<word.length; ++i) {
+            unsigned char c=word.at(i);
+            unsigned start=offset+i;
+            if (c=='#' && st==S_CODE && vfs_directive_start(data,start)) ++count;
+            st=dfa_apply(dfa_char_trans(c),st);
         }
     }
-    const unsigned char* chunk = (const unsigned char*)s_buf + threadIdx.x * VFS_DFA_CHUNK;
-    uint32_t cnt = 0;
-    for (uint32_t off = 0; off < len; off++) {
-        unsigned char c = chunk[off];
-        if (c == '#' && st == S_CODE) {
-            uint32_t ls = s + off;
-            bool ok = true;
-            while (ls > 0) {
-                char prev = (ls > s) ? (char)chunk[ls - 1u - s] : data[ls - 1u];
-                if (prev == '\n' || prev == '\0') break;
-                if (prev != ' ' && prev != '\t') { ok = false; break; }
-                ls--;
-            }
-            if (ok && ls >= 2 && data[ls - 1] == '\n' && data[ls - 2] == '\\') ok = false;
-            if (ok) cnt++;
-        }
-        st = dfa_apply(dfa_char_trans(c), st);
-    }
-    chunk_dcnt[cid] = cnt;
+    for (unsigned step=16; step; step/=2)
+        count+=__shfl_down_sync(0xffffffffu,count,step);
+    if (!lane) chunk_dcnt[cid]=count;
 }
 
 __global__ void k_vfs_dir_emit(
@@ -11677,9 +11663,9 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     CUDA_CHECK(cudaMemset(d_vnl + vchunks, 0, sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_vdcnt + vchunks, 0, sizeof(uint32_t)));
 
-    uint32_t vgrid64 = (vchunks + 63u) / 64u;
+    uint32_t warp_grid = (vchunks + VFS_WARPS_PER_BLOCK - 1) / VFS_WARPS_PER_BLOCK;
     uint32_t vgrid   = (vchunks + 255u) / 256u;
-    k_vfs_dfa_reduce<<<vgrid64, 64>>>(vfs.d_data, vn, d_vdfa, d_vnl, vchunks);
+    k_vfs_dfa_reduce<<<warp_grid, 32 * VFS_WARPS_PER_BLOCK>>>(vfs.d_data, vn, d_vdfa, d_vnl, vchunks);
 
     DfaComposeOp dfa_op;
     size_t tb1 = 0, tb2 = 0;
@@ -11689,7 +11675,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     CUDA_CHECK(cub::DeviceScan::ExclusiveScan(d_vtmp, tb1, d_vdfa, d_vdfa_pre, dfa_op, DFA_IDENTITY, vchunks));
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(d_vtmp, tb2, d_vnl, d_vnl_pre, vchunks + 1));
 
-    k_vfs_dir_count<<<vgrid64, 64>>>(vfs.d_data, vn, d_vdfa_pre, d_vnl_pre, d_vdcnt, d_chunk_st, vchunks);
+    k_vfs_dir_count<<<warp_grid, 32 * VFS_WARPS_PER_BLOCK>>>(vfs.d_data, vn, d_vdfa_pre, d_vdcnt, d_chunk_st, vchunks);
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(d_vtmp, tb2, d_vdcnt, d_vdoff, vchunks + 1));
     uint32_t total_dirs = 0;
     CUDA_CHECK(cudaMemcpy(&total_dirs, d_vdoff + vchunks, sizeof(uint32_t), cudaMemcpyDeviceToHost));
