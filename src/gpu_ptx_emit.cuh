@@ -668,7 +668,9 @@ struct Emitter : Cursor {
             if (fullMask) { fail("ambiguous shuffle adapter"); return {}; }
             fullMask=true;
         }
-        if (word(id,"__shfl_xor_sync") || fullMask) {
+        bool up=word(id,"__shfl_up_sync"), down=word(id,"__shfl_down_sync");
+        bool indexed=word(id,"__shfl_sync");
+        if (word(id,"__shfl_xor_sync") || fullMask || up || down || indexed) {
             Value mask{};
             if (fullMask) {
                 mask={UInt,fresh()};
@@ -680,7 +682,7 @@ struct Emitter : Cursor {
             Value value=expression(0,depth+1);
             require(TK_COMMA,"expected shuffle lane mask");
             Value lane=expression(0,depth+1);
-            if (wide(mask.type) || wide(lane.type) || wide(value.type)) fail("shuffle requires 32-bit arguments");
+            if (wide(mask.type) || wide(lane.type)) fail("shuffle control requires 32-bit arguments");
             if (mask.type==Float || lane.type==Float) fail("shuffle masks must be integral");
             unsigned width=32;
             if (take(TK_COMMA)) {
@@ -690,9 +692,23 @@ struct Emitter : Cursor {
             }
             require(TK_RPAREN,"expected end of shuffle");
             // PTX encodes the segment mask in bits 12:8 and the clamp in 4:0.
-            unsigned r=fresh();
-            write("shfl.sync.bfly.b32 "); reg(r); comma(value.reg); comma(lane.reg);
-            write(", "); number(((32-width)<<8)|31); comma(mask.reg); finish();
+            unsigned control=((32-width)<<8)|(up?0:31);
+            unsigned r=fresh(), lo=value.reg, hi=0;
+            if (wide(value.type)) {
+                lo=fresh(); hi=fresh();
+                write("mov.b64 {"); reg(lo); comma(hi); write("}"); comma(value.reg,value.type); finish();
+            }
+            // Both halves of a 64-bit value must see the same participating lanes.
+            for (unsigned part=0;part<(wide(value.type)?2u:1u);++part) {
+                unsigned src=part?hi:lo;
+                write(up?"shfl.sync.up.b32 ":down?"shfl.sync.down.b32 ":
+                      indexed?"shfl.sync.idx.b32 ":"shfl.sync.bfly.b32 ");
+                reg(wide(value.type)?src:r); comma(src); comma(lane.reg);
+                write(", "); number(control); comma(mask.reg); finish();
+            }
+            if (wide(value.type)) {
+                write("mov.b64 "); reg(r,'d'); write(", {"); reg(lo); comma(hi); write("};\n");
+            }
             return {value.type,r};
         }
         const Function* f=find(id,Helper);
@@ -1198,7 +1214,8 @@ struct Emitter : Cursor {
     __device__ void for_loop(unsigned depth) {
         unsigned saved=nvars;
         require(TK_LPAREN,"expected '(' after for");
-        if (kind()!=TK_LONG && kind()!=TK_INT_KW && kind()!=TK_UNSIGNED) {
+        if (kind()!=TK_LONG && kind()!=TK_INT_KW && kind()!=TK_UNSIGNED &&
+            !word(pos,"int64_t") && !word(pos,"int32_t") && !word(pos,"uint32_t") && !word(pos,"size_t")) {
             fail("for requires an initialized integer iterator");
             return;
         }
@@ -1258,6 +1275,13 @@ struct Emitter : Cursor {
         if (depth>8) fail("block nesting exceeds 8");
         if (!ok()) return;
         if (take(TK_SEMI)) return;
+        if (kind()==TK_LPAREN && pos+2<end && ts.d_kind[pos+1]==TK_VOID &&
+            ts.d_kind[pos+2]==TK_RPAREN) {
+            pos+=3;
+            expression(0,depth+1);
+            require(TK_SEMI,"expected ';' after discarded expression");
+            return;
+        }
         if (take(TK_LBRACE)) {
             unsigned saved=nvars;
             while (pos<end && ok() && kind()!=TK_RBRACE) statement(depth+1);

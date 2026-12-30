@@ -145,3 +145,13 @@ __global__ void pointer_spaces(float* output) {
     float before=pointer_exchange(output,i);
     output[i]=output[i]+before;
 }
+
+__global__ void subgroup_exchange(double* output) {
+    int i=threadIdx.x;
+    double x=(i+1)*1.00000000023283064365386962890625;
+    double left=__shfl_up_sync(0xffffffffu,x,1,8);
+    double right=__shfl_down_sync(0xffffffffu,x,1,8);
+    double selected=__shfl_sync(0xffffffffu,x,3,8);
+    double partner=__shfl_xor_sync(0xffffffffu,x,2,8);
+    output[i]=left+right*128.0+selected*16384.0+partner*2097152.0;
+}

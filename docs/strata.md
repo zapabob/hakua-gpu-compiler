@@ -200,7 +200,7 @@ two accumulation modes. It does not test an entire inference run.
 ## Elementwise kernels
 
 Set `-DGPUCC_STRATA_ELEMENTWISE=ON` in the unified build. GPUCC compiles
-six entries from `elementwise.cu`. The remaining kernels and host
+eight entries from `elementwise.cu`. The remaining kernels and host
 launchers stay with NVCC. SiLU computes the exponential in binary64 via
 the CUDA device library and rounds the result of the division to binary32.
 Run `cmake --build <build> --target gpucc_elementwise_check -j1` to
@@ -210,6 +210,12 @@ without offsets. The FP16 and BF16 kernels inline the original
 `f16_from_f32` and `bf16_from_f32` definitions from Strata's headers.
 The test varies all 65,536 high words of binary32 with twelve low words
 covering rounding ties and adjacent values, including NaNs and subnormals.
+The GDN gate test covers the softplus threshold and extreme inputs.
+The weighted RMSNorm kernel reduces one row per warp and broadcasts the
+inverse RMS from lane zero. Its tests cover 2, 4 and 7 rows, with and
+without weights, including both sides of the 256-column cache boundary.
+Four guard rows detect writes from excess warps in the last block.
+This entry is separate from the `GPUCC_STRATA_NORM` module.
 All comparisons include guard elements after the array.
 
 ## Build with GPUIR as well as GPUCC

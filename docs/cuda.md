@@ -39,7 +39,10 @@ transfer. The host restores declaration order and writes one module per input. `
   inline depth is eight, subject to the per-function budgets below. A
   helper containing a barrier must be called by the entire block.
   Use `sqrtf`, `fmaf`, `fminf` and `fmaxf` for binary32. The unsuffixed
-  forms take binary64. `__shfl_xor_sync` handles 32-bit values. Use integral masks and an optional literal shuffle width
+  forms take binary64. `__shfl_sync`, `__shfl_up_sync`, `__shfl_down_sync`
+  and `__shfl_xor_sync` support 32- and 64-bit numeric values. The two
+  halves of a 64-bit value use identical lane controls and masks.
+  Use 32-bit integral masks and an optional literal shuffle width
   of 1, 2, 4, 8, 16 or 32. All lanes named by the mask must participate.
 - Values use 32-bit `int`, `unsigned` and `float`, or 64-bit `double`. An `f` suffix selects binary32. Unsuffixed floating literals select binary64. Kernel pointers support one-dimensional subscripts. Static `__shared__` arrays use constant lengths and top-level `__syncthreads()` barriers.
 - Per-thread local arrays of 32-bit or 64-bit numeric elements accept a literal

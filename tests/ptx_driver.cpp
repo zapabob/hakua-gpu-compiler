@@ -148,6 +148,15 @@ int main(int argc, char** argv) {
     for (int i=0;i<64;++i)
         local[i]=i==0?10.0:i%4==0?i+0.5:i%4==1?i+1.5:i%4==2?0:10.5;
     verify(out,local,"conditional local array");
+    void* exchange[]={&out};
+    run(module,"subgroup_exchange",1,1,64,1,exchange);
+    for (int i=0;i<64;++i) {
+        int lane=i%8;
+        auto value=[](int j){return (j+1)*1.00000000023283064365386962890625;};
+        local[i]=value(lane==0?i:i-1)+value(lane==7?i:i+1)*128.0+
+                 value(i-lane+3)*16384.0+value(i^2)*2097152.0;
+    }
+    verify(out,local,"double shuffle across eight-lane groups");
     void* spaces[]={&out};
     run(module,"pointer_spaces",1,1,64,1,spaces);
     std::vector<float> pointers(64);

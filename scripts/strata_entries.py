@@ -16,6 +16,8 @@ GROUPS = {
         "silu_kernel": "ll",
         "to_f16_kernel": "lll",
         "to_bf16_kernel": "lll",
+        "gdn_gate_kernel": "lllll",
+        "rms_norm_weighted_kernel": "llllf",
     },
     "gr": {
         "down_silu": "lrf",
@@ -114,7 +116,8 @@ def compile_entries(compiler: str, include: Path, entries: list[Entry], folder: 
         else:
             flags.extend(f"--device-entry={name}" for name in GROUPS[group])
         if group == "elementwise":
-            flags.extend(["--device-helper=f16_from_f32", "--device-helper=bf16_from_f32"])
+            flags.extend(["--device-helper=f16_from_f32", "--device-helper=bf16_from_f32",
+                          "--device-helper=softplus_dev"])
         if group == "hy4":
             flags.append("-DHY4_CUDA=1")
         batches.setdefault(tuple(flags), []).append(entry)
@@ -188,6 +191,9 @@ def render(args: Entry, module: str) -> dict[Path, str]:
             raise ValueError(f"unsupported body in {name}")
         defs[name] = (match, end)
     originals = []
+    if args.group == "elementwise":
+        softplus = unique(r"^__device__ __forceinline__ float softplus_dev\([^()]*\)\s*\{[^{}]*\}", source)
+        originals.append(softplus[0])
     if args.group in ("gdn", "gr"):
         constant, first = ("S", "conv_silu") if args.group == "gdn" else ("THREADS", "down_silu")
         start = unique(rf"^constexpr int {constant} = [0-9]+;", source).start()
@@ -217,16 +223,20 @@ def render(args: Entry, module: str) -> dict[Path, str]:
         # selected names into it and leave all existing launches intact.
         alias = f"using ::gpucc_{args.group}::{name};"
         source = source[: match.start()] + alias + source[end :]
-    if args.group in ("gdn", "gr"):
-        # Only host launchers and the width constant remain in this TU.
-        # Leave the original helper definitions in the NVCC test oracle.
-        names = ("warp_sum", "norm_sum", "sigmoid") if args.group == "gdn" else ("sigmoid", "scale_zero_bias")
-        for name in names:
-            helper = unique(
-                rf"^__device__ __forceinline__ float {name}\([^()]*\)\s*\{{[^{{}}]*\}}",
-                source,
-            )
-            source = source[:helper.start()] + source[helper.end():]
+    # Drop inlined definitions only when the remaining source has no callers.
+    helper_names = {
+        "elementwise": ("softplus_dev",),
+        "gdn": ("warp_sum", "norm_sum", "sigmoid"),
+        "gr": ("sigmoid", "scale_zero_bias"),
+    }
+    for name in helper_names.get(args.group, ()):
+        helper = unique(
+            rf"^__device__ __forceinline__ float {name}\([^()]*\)\s*\{{[^{{}}]*\}}",
+            source,
+        )
+        remaining = source[:helper.start()] + source[helper.end():]
+        if not re.search(rf"\b{name}\b", remaining):
+            source = remaining
     prefix = (
         "#pragma once\n#include <cuda_runtime.h>\n#include <cuda_fp16.h>\n"
         "#include <cuda_bf16.h>\n#include <cstdint>\n"
