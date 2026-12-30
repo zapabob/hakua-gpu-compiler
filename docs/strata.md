@@ -294,4 +294,35 @@ from `src/split/src/kernels.cu` and runs the generated invokers on SM 86
 and SM 120. Both devices must be present. The test checks the histogram,
 packed layer and expert IDs, the 64-bit counter and untouched output slots.
 Atomic updates can arrive in any order, so the test compares frequencies.
-The split engine continues to use its existing production kernels.
+This check alone leaves the split engine unchanged.
+
+## Build the split engine with GPUCC routing
+
+In a unified CUDA build configured with the GPUCC hook, enable the split
+engine and its routing bridge together. For example, in a VS x64 shell
+with `$engine` pointing to Strata's engine directory, run
+
+```powershell
+cmake -S $engine -B build-win/strata-unified -DSTRATA_BUILD_SPLIT=ON `
+  -DSTRATA_SPLIT_ARCH=86 -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared `
+  -DGPUCC_STRATA_SPLIT_TRACE=ON
+cmake --build build-win/strata-unified --target gpucc_split_trace_check -j1
+cmake --build build-win/strata-unified --target strata-split-2 -j1
+```
+
+Use `STRATA_SPLIT_ARCH=120` for an SM 120 engine. Strata builds each split
+executable for one architecture. Testing each card individually does not
+establish that a mixed-architecture pair can run a split model.
+
+The hook replaces the generated `kernels_p0.cu` input for each selected
+card count. GPUCC emits PTX for the count and trace kernels in one batch
+with other enabled groups. NVCC assembles that PTX and compiles the original
+launchers, registration code and other kernels. Partitions 1 through 8
+keep their existing inputs. Set `GPUCC_STRATA_SPLIT_TRACE=OFF` to restore
+the original partition. The Strata checkout is unchanged.
+
+The check builds the partition with two-card settings and runs on each
+available SM 86 or SM 120 device. It captures both launchers on a non-blocking
+stream and replays them as a CUDA graph. It checks CPU histograms, original
+NVCC kernels, 64-bit lengths, ticket bounds and packed IDs across five
+input sizes and three initial counter values. It does not load a model.

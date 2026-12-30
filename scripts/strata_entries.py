@@ -9,6 +9,10 @@ from pathlib import Path
 
 # CUDA inline PTX constraints in source parameter order.
 GROUPS = {
+    "split_trace": {
+        "k_route_count": "lrl",
+        "k_route_trace": "lrrlll",
+    },
     "routing": {
         "k_route_count": "lrl",
         "k_route_scan": "lrlll",
@@ -76,7 +80,7 @@ def inline(name: str, abi: str, params: str, module: str) -> str:
         label = re.search(r"\b(\w+)$", arg)
         if not label:
             raise ValueError(arg)
-        kind = "l" if "*" in arg or arg.startswith(("long long ", "int64_t ")) else {"float": "f", "int": "r"}[arg.split()[0]]
+        kind = "l" if "*" in arg or arg.startswith(("long long ", "unsigned long long ", "int64_t ", "uint64_t ")) else {"float": "f", "int": "r"}[arg.split()[0]]
         ty, reg, bits = ("u64", "d", 64) if code == "l" else ("b32", "r", 32)
         if kind != code or param.strip() != f".param .{ty} arg{i}":
             raise ValueError(f"ABI changed for {name} argument {arg}")
@@ -115,7 +119,7 @@ def compile_entries(compiler: str, include: Path, entries: list[Entry], folder: 
     for entry in entries:
         group = entry.group
         sm = 120 if group == "ncx" else 86
-        maths = "--fp-strict" if group == "routing" else "--external-math"
+        maths = "--fp-strict" if group in ("routing", "split_trace") else "--external-math"
         flags = [maths, f"-arch=sm_{sm}", f"-I{include}", f"-I{entry.source.parent}"]
         if group in ("gdn", "gr"):
             flags.append("--device-only")
@@ -265,6 +269,7 @@ def render(args: Entry, module: str) -> dict[Path, str]:
         compiled = compiled.replace("gpucc_math_", f"gpucc_{args.group}_math_")
     anchor = {"hy4": "using namespace hy4;", "ncx": "namespace ncx::sm120 {",
               "routing": "namespace {",
+              "split_trace": '#include "kernels.hpp"',
               "elementwise": "namespace strata::kernels {",
               "gr": "namespace strata::kernels {", "gdn": "namespace strata::kernels {"}[args.group]
     start = unique("^" + re.escape(anchor) + "$", source).start()

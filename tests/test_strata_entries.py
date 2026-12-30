@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.strata_entries import Entry, compile_entries, inline, unique, update
+from scripts.strata_entries import Entry, compile_entries, inline, render, unique, update
 
 MODULE = """.visible .entry k(.param .u64 arg0, .param .b32 arg1)
 {
@@ -130,3 +130,38 @@ void host_only() {}
     assert failed.returncode and "down_silu" in failed.stderr
     assert previous == {p: p.read_bytes() for p in tmp_path.glob("hy4.*")}
     assert not list(tmp_path.glob("gr.*"))
+
+
+@pytest.mark.skipif("GPUCC_TEST_COMPILER" not in os.environ, reason="needs gpucc")
+def test_split_launchers_preserve_64_bit_capacity(tmp_path: Path) -> None:
+    src = tmp_path / "kernels.cu"
+    src.write_text("""#include "kernels.hpp"
+namespace fnx {
+namespace {
+__global__ void k_route_count(const int* ids, int n, unsigned* cnt) {
+    atomicAdd(cnt,1u);
+}
+__global__ void k_route_trace(const int* ids, int n, int layer, unsigned* trace, unsigned long long* len, unsigned long long cap) {
+    if (threadIdx.x>=n) return;
+    const unsigned long long at=atomicAdd(len,1ull);
+    if (at<cap) trace[at]=ids[threadIdx.x];
+}
+}
+void route_count(const int* ids,int n,unsigned* cnt,cudaStream_t st) {
+    k_route_count<<<1,256,0,st>>>(ids,n,cnt);
+}
+}
+""")
+    entry = Entry("split_trace", src, tmp_path / "split_trace.cu")
+    module = compile_entries(os.environ["GPUCC_TEST_COMPILER"], tmp_path, [entry], tmp_path)[entry]
+    outputs = render(entry, module.read_text())
+    host = outputs[entry.output]
+    assert host.startswith('#include "split_trace.cuh"')
+    assert "using ::gpucc_split_trace::k_route_count;" in host
+    assert "k_route_count<<<1,256,0,st>>>(ids,n,cnt);" in host
+    kernels = outputs[entry.output.with_suffix(".kernels.cu")]
+    assert '"l"(cap)' in kernels and "atom.global.add.u64" in kernels
+    assert "bra gpucc_done;" in kernels
+    src.write_text(src.read_text().replace("unsigned long long cap", "int cap"))
+    with pytest.raises(ValueError, match="ABI changed"):
+        render(entry, module.read_text())
