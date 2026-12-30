@@ -19,6 +19,11 @@ To include a directive
 at each possible chunk alignment, run the `gpu_sequence` CTest first and
 add `--directives build-win/seq_directives.c`.
 
+For a single native C++ input, pass `--cpp-source tests/cpp_scalar_pairs.cpp`
+on its own with the two executable paths. This reports the combined
+C++ lowering and declaration time as well as the total compile time.
+The fixture exercises all 16 ordered scalar pairs in two function templates.
+
 The VFS DFA measurement covers the prefix scans, directive index and
 associated allocations. It is part of Pass 0. The PP column covers the
 whole GPU preprocessing stage, including Pass 0, macro expansion and

@@ -163,6 +163,14 @@
         need(TK_GT,"expected end of template parameters");
         bool structure=take(TK_STRUCT), cls=!structure && match("class");
         unsigned start=pos;
+        // Find this declaration once, then address its specialisations directly.
+        preparedBase=preparedCount;
+        for (unsigned i=0;i<preparedCount;i+=ScalarTypes) {
+            if (batch->rows[i/ScalarTypes].token+4==paramName) {
+                preparedBase=i;
+                break;
+            }
+        }
         if (structure || cls) classInstances(cls,start);
         else for (unsigned a=Int;a<=Double && ok();++a) {
             for (unsigned b=paramSecond?Int:0;b<=(paramSecond?Double:0) && ok();++b) {

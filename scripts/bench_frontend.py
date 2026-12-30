@@ -42,6 +42,9 @@ def benchmark(binary, cases, rounds, folder):
     pass0 = median_round(r"Pass0=([\d.]+)")
     pp = median_round(r"PP=([\d.]+)ms")
     wall = median_round(r"Wall_Total=([\d.]+)")
+    if len(cases) == 1 and cases[0][1] == "obj":
+        decl = median_round(r"Decl=([\d.]+)ms")
+        print(f"{binary.name} declaration and C++ lowering={decl:.2f}ms")
     print(f"{binary.name} VFS DFA stage={dfa:.2f}ms Pass0={pass0:.2f}ms "
           f"PP={pp:.2f}ms warm round={wall:.2f}ms whole process={elapsed:.3f}s")
     return outputs
@@ -51,6 +54,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("baseline", type=Path)
     parser.add_argument("candidate", type=Path)
+    parser.add_argument("--cpp-source", type=Path, help="Measure one native C++ source in isolation")
     parser.add_argument("--engine", type=Path, help="Strata engine directory for GR CUDA input")
     parser.add_argument("--split-trace", action="store_true",
                         help="Include the split engine count and trace kernels with --engine")
@@ -60,7 +64,11 @@ def main():
     if args.split_trace and not args.engine:
         parser.error("--split-trace requires --engine")
     cases = [(["-c", "tests/win64_min.c"], "obj"), (["-c", "tests/cpp_ranges.cpp"], "obj")]
-    if args.engine:
+    if args.cpp_source:
+        if args.engine or args.directives:
+            parser.error("--cpp-source cannot be combined with mixed workload inputs")
+        cases = [(["--cxx-backend=gpu", "-c", str(args.cpp_source.resolve(strict=True))], "obj")]
+    elif args.engine:
         engine = args.engine.resolve(strict=True)
         cases.append((["--device-only", "--external-math", f"-I{engine / 'include'}",
                        str(engine / "src/kernels/cuda/native_gr_postops.cu")], "ptx"))

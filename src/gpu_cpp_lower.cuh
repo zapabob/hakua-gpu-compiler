@@ -20,7 +20,10 @@ struct Signature { unsigned result, count, args[Args]; };
 // Candidates are keyed by source position. An overflowing wave falls back
 // as a whole so atomic reservation order never affects code generation.
 constexpr unsigned ScalarTypes=Double-Int+1, TemplateLimit=Functions/ScalarTypes;
-struct TemplateBatch { unsigned token[TemplateLimit]; };
+// Each row has four workers, one per first argument. Unary templates
+// reserve one row, binary templates reserve one row per second argument.
+struct TemplateRow { unsigned token, second; };
+struct TemplateBatch { TemplateRow rows[TemplateLimit]; };
 struct Result { unsigned size, body, at, reused; char error[112]; };
 enum Lifetime { Ordinary, Elements, HeapElements, PendingObject, CatchOwner, Message, TailStorage, Relocating };
 struct Var { unsigned name, type; bool ref, readonly; unsigned extent=0; bool deduced=false; bool fixed=false; Lifetime lifetime=Ordinary; unsigned guard=0; bool rvalue=false; };
@@ -50,7 +53,8 @@ struct Node {
 struct Parser {
     Result result;
     const Parser* prepared;
-    unsigned preparedCount, bodyStart, bodyOffset, signaturePointers;
+    const TemplateBatch* batch;
+    unsigned preparedCount, preparedBase, bodyStart, bodyOffset, signaturePointers;
 
     TokenStreamSoA ts;
     const unsigned* templateIds;
@@ -1390,24 +1394,26 @@ struct Parser {
     // Keep signature checks, pointer interning and overload registration in
     // lexical order. Only a self-contained scalar body may be copied.
     __device__ bool reuseBody() {
-        if (!preparedCount || specialization<Int || specialization>Double ||
-            !paramName || paramSecond || owner || nrecord || nconstant || nalias ||
-            nglobal || ncb || nnodes || exceptions || heap || pairs) return false;
-        for (unsigned i=specialization-Int;i<preparedCount;i+=ScalarTypes) {
-            const Parser& p=prepared[i];
-            if (p.bodyStart!=pos || p.paramName!=paramName || !p.ok() ||
-                p.nfunc!=1 || p.nptr!=p.signaturePointers || p.integerOnly ||
-                p.ncb || p.nrecord || p.serial || p.heap || p.exceptions || p.pairs || p.funcs[0].escaping) continue;
-            for (unsigned t=0;t<Record;++t) if (p.helpers[t] || p.sums[t]) return false;
-            unsigned bytes=p.result.size-p.bodyOffset;
-            if (bytes>sizeof(out)-result.size) return false;
-            memcpy(out+result.size,p.out+p.bodyOffset,bytes);
-            result.size+=bytes;
-            pos=p.pos;
-            ++result.reused;
-            return true;
-        }
-        return false;
+        unsigned first=specialization&255, second=specialization>>8;
+        if (!preparedCount || first<Int || first>Double || !paramName ||
+            (paramSecond ? second<Int || second>Double : second!=0) ||
+            owner || nrecord || nconstant || nalias || nglobal || ncb ||
+            nnodes || exceptions || heap || pairs) return false;
+        unsigned i=preparedBase+(first-Int)+(second ? (second-Int)*ScalarTypes : 0);
+        if (i>=preparedCount) return false;
+        const Parser& p=prepared[i];
+        if (p.bodyStart!=pos || p.paramName!=paramName || p.paramSecond!=paramSecond ||
+            p.specialization!=specialization || !p.ok() || p.nfunc!=1 ||
+            p.nptr!=p.signaturePointers || p.integerOnly || p.ncb || p.nrecord ||
+            p.serial || p.heap || p.exceptions || p.pairs || p.funcs[0].escaping) return false;
+        for (unsigned t=0;t<Record;++t) if (p.helpers[t] || p.sums[t]) return false;
+        unsigned bytes=p.result.size-p.bodyOffset;
+        if (bytes>sizeof(out)-result.size) return false;
+        memcpy(out+result.size,p.out+p.bodyOffset,bytes);
+        result.size+=bytes;
+        pos=p.pos;
+        ++result.reused;
+        return true;
     }
     __device__ void function(unsigned type,unsigned id,bool ce,bool cLink,bool ctor=false,bool dtor=false,bool virt=false) {
         if (nfunc>=Functions) { fail("too many definitions"); return; }
@@ -1695,10 +1701,21 @@ static __global__ void index_template_ids(TokenStreamSoA ts,unsigned* masks,Temp
     bool valid=i<ts.total_tokens;
     bool candidate=i+1<ts.total_tokens && ts.d_kind[i]==TK_IDENT && ts.d_kind[i+1]==TK_LT;
     if (candidate && ts.d_len[i]==8 && i+5<ts.total_tokens &&
-        ts.d_kind[i+3]==TK_IDENT && ts.d_kind[i+4]==TK_GT && ts.d_kind[i+5]!=TK_STRUCT &&
-        dev_streq_cstr(ts.d_src+ts.d_off[i],8,"template")) {
-        unsigned slot=atomicAdd(candidates,1u);
-        if (slot<TemplateLimit) batch->token[slot]=i;
+        ts.d_kind[i+3]==TK_IDENT && dev_streq_cstr(ts.d_src+ts.d_off[i],8,"template")) {
+        auto keyword=[&](unsigned j,const char* name) {
+            return ts.d_kind[j]==TK_IDENT && dev_streq_cstr(ts.d_src+ts.d_off[j],ts.d_len[j],name);
+        };
+        bool pair=i+8<ts.total_tokens && ts.d_kind[i+4]==TK_COMMA &&
+            (keyword(i+5,"class") || keyword(i+5,"typename")) &&
+            ts.d_kind[i+6]==TK_IDENT && ts.d_kind[i+7]==TK_GT;
+        unsigned start=i+(pair?8:5);
+        if ((pair || ts.d_kind[i+4]==TK_GT) && (keyword(i+2,"class") || keyword(i+2,"typename")) &&
+            ts.d_kind[start]!=TK_STRUCT && !keyword(start,"class") && !keyword(start,"constexpr")) {
+            unsigned rows=pair?ScalarTypes:1;
+            unsigned base=atomicAdd(candidates,rows);
+            if (base+rows<=TemplateLimit)
+                for (unsigned j=0;j<rows;++j) batch->rows[base+j]={i,pair?Int+j:0u};
+        }
     }
     unsigned mask=__ballot_sync(0xffffffffu,candidate);
     bool boundary=valid && ts.d_kind[i]==TK_RBRACE && ts.d_depth[i]==1;
@@ -1746,13 +1763,13 @@ static __global__ void lower(TokenStreamSoA ts,const TuDesc* tus,Parser* parsers
     if (!jobs) {
         // Each specialization gets an independent warp. Reject dependencies
         // before parsing so a worker cannot resolve a call against a partial TU.
-        unsigned slot=blockIdx.x, start=batch->token[slot/ScalarTypes];
+        unsigned slot=blockIdx.x;
+        TemplateRow row=batch->rows[slot/ScalarTypes];
+        unsigned start=row.token, signature=start+(row.second?8:5);
         Parser& p=prepared[slot];
         p.ts=ts;
         p.templateIds=masks;
-        if ((!p.word(start+3,"class") && !p.word(start+3,"typename")) ||
-            p.word(start+6,"class") || p.word(start+6,"constexpr")) return;
-        unsigned brace=start+5;
+        unsigned brace=signature;
         while (brace<ts.total_tokens && ts.d_kind[brace]!=TK_LBRACE) {
             if (ts.d_kind[brace]==TK_EOF || ts.d_kind[brace]==TK_SEMI || brace-start>128) return;
             ++brace;
@@ -1761,13 +1778,18 @@ static __global__ void lower(TokenStreamSoA ts,const TuDesc* tus,Parser* parsers
         unsigned end=ts.d_match[brace];
         if (end<=brace || end>=ts.total_tokens || ts.d_kind[end]!=TK_RBRACE) return;
         for (unsigned j=brace+1;j<end;++j) {
-            if (ts.d_kind[j]==TK_EOF || ts.d_kind[j]==TK_COLON ||
-                ((ts.d_kind[j]==TK_IDENT || ts.d_kind[j]==TK_GT) && ts.d_kind[j+1]==TK_LPAREN)) return;
+            if (ts.d_kind[j]==TK_EOF || ts.d_kind[j]==TK_COLON) return;
+            if (ts.d_kind[j+1]!=TK_LPAREN) continue;
+            if (ts.d_kind[j]==TK_IDENT) return;
+            // A scalar static_cast<T>(x) needs no lookup in the enclosing TU.
+            if (ts.d_kind[j]==TK_GT && !(j>=brace+4 && ts.d_kind[j-2]==TK_LT &&
+                                         p.word(j-2,"static_cast"))) return;
         }
         p.ts.total_tokens=end+1;
         p.paramName=start+4;
-        p.pos=start+5;
-        p.specialization=Int+slot%ScalarTypes;
+        p.paramSecond=row.second?start+7:0;
+        p.pos=signature;
+        p.specialization=(Int+slot%ScalarTypes)|(row.second<<8);
         p.definition(false);
         if (p.pos!=end+1) p.bodyStart=0;
         return;
@@ -1778,6 +1800,7 @@ static __global__ void lower(TokenStreamSoA ts,const TuDesc* tus,Parser* parsers
     if (job.part!=Functions) r=split[job.tu].ranges[job.part];
     ts.total_tokens=r.start+r.count;
     Parser& parser=parsers[job.slot];
+    parser.batch=batch;
     parser.prepared=prepared;
     parser.preparedCount=preparedCount;
     parser.ts=ts;

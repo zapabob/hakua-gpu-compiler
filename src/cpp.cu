@@ -13,7 +13,7 @@ bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfil
     unsigned* flags=nullptr;
     Worker* deviceJobs=nullptr;
     CUDA_CHECK(cudaMalloc(&split,sizeof(FunctionRanges)*count));
-    // Return the template count with the TU split counts in one transfer.
+    // Return the template row count with the TU split counts in one transfer.
     CUDA_CHECK(cudaMalloc(&flags,sizeof(unsigned)*(count+1)+sizeof(TemplateBatch)));
     batch=reinterpret_cast<TemplateBatch*>(flags+count+1);
     CUDA_CHECK(cudaMemset(flags+count,0,sizeof(unsigned)));
@@ -37,8 +37,8 @@ bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfil
             jobs.push_back({u,pieces[u]>1?j:Functions,unsigned(jobs.size())});
     }
     unsigned workers=unsigned(jobs.size());
-    unsigned templates=pieces[count];
-    unsigned extra=templates<=(Functions-workers)/ScalarTypes ? templates*ScalarTypes : 0;
+    unsigned rows=pieces[count];
+    unsigned extra=rows<=(Functions-workers)/ScalarTypes ? rows*ScalarTypes : 0;
     CUDA_CHECK(cudaMalloc(&parser,sizeof(Parser)*(workers+extra)));
     CUDA_CHECK(cudaMalloc(&results,sizeof(Result)*workers));
     CUDA_CHECK(cudaMalloc(&deviceJobs,sizeof(Worker)*workers));

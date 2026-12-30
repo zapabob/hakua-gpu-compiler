@@ -2,57 +2,47 @@
 
 # Hakua GPU Compiler
 
-**[Download v0.2.1 · Windows x64](https://github.com/zapabob/hakua-gpu-compiler/releases/tag/v0.2.1)**　·　[English](#english)　·　[日本語](#日本語)　·　[Quick start · 実行例](#quick-start)　·　[Strata](docs/strata.md)
+[**Windows x64 · v0.2.2**](https://github.com/zapabob/hakua-gpu-compiler/releases/tag/v0.2.2) · [English](#english) · [日本語](#日本語) · [Quick start](#quick-start) · [Strata](docs/strata.md)
 
 ## English
 
-**Compile CPU programmes and GPU kernels on an NVIDIA GPU.** Hakua GPU Compiler (`gpucc`) runs preprocessing, tokenisation, parsing and code generation on CUDA cores. The host handles files, schedules work and calls the system linker.
+**Use NVIDIA GPUs to compile C and C++ for x86-64, and CUDA kernels for NVIDIA GPUs.** Hakua (`gpucc`) runs preprocessing, tokenisation, parsing and code generation on CUDA cores. The host reads files, schedules batches and invokes the system linker.
 
-| Input | Output | Target |
+| Source | What GPUCC produces | Where it runs |
 | --- | --- | --- |
-| C99 with selected GNU extensions | COFF on Windows, ELF64 on Linux | x86-64 |
-| [C++ subset](docs/cpp.md) | Native objects via the GPU C pipeline | x86-64 |
-| [CUDA subset](docs/cuda.md) | PTX or a C++17 header containing PTX and launch functions | SM 86 and SM 120 |
+| C99 with selected GNU extensions | COFF on Windows or ELF64 on Linux | x86-64 CPU |
+| [C++ subset](docs/cpp.md) | Native objects through the GPU C pipeline | x86-64 CPU |
+| [CUDA subset](docs/cuda.md) | PTX or a C++17 header with PTX and launch functions | SM 86 and SM 120 |
 
-### What changed in v0.2.1
+### What changed in v0.2.2
 
-GPUCC now parses predefined macros with 128 CUDA threads and reuses scan buffers between jobs. The C++ parser uses identifier hashes to narrow overload searches. On an RTX 3080, the median warm compile of `cpp_ranges.cpp` fell from 616 ms to 507 ms with identical object bytes. The Windows ZIP also includes the [Strata CMake integration](docs/strata.md).
+- **C++ templates.** Independent function bodies with one or two scalar type parameters can run on 4 or 16 GPU workers. The parser checks signatures and overloads in declaration order. It falls back to ordered parsing when a body needs shared state or the batch exceeds the worker budget.
+- **Preprocessing.** GPUCC retains up to eight pieces of each short source interval, avoiding a second scan. The cache uses at most 8 MiB.
+- **CUDA and Strata.** Selected 32-bit and 64-bit atomic operations now work in kernels and device helpers. The optional [Strata integration](docs/strata.md) covers the bundled Zstd decoder, Qwen routing and split-engine tracing. MSVC and NVCC still compile the rest of the engine.
 
-### Compiler features
+### Choosing a compilation path
 
-- **Select kernels from mixed CUDA files.** Name up to 16 kernels and device helpers. GPUCC parses their signatures in parallel. The generated header lets a C++ application launch them through the CUDA Driver API without invoking NVCC for that step.
-- **Reuse a CUDA context.** Batch files with common options using `--outdir`. Separate jobs with different options using `--next`. Jobs run in order and stop at the first failure.
-- **Control rounding.** For supported binary32 and binary64 operations, `--fp-strict` preserves subnormals, rounds to nearest with ties to even and rejects approximate maths. Explicit FMA rounds once. See [literal rounding and test coverage](docs/cuda.md#floating-point-verification).
-- **Build Strata on Windows.** The optional [CMake hook](docs/strata.md) compiles the bundled Zstd decoder and selected CUDA kernels. MSVC and NVCC handle the remaining sources. [GPUIR](docs/strata.md#build-with-gpuir-as-well-as-gpucc) can also provide a GGUF inspection helper for Strata Terminal.
+Use `--outdir` to batch files with the same options. Use `--next` for jobs with different options in one CUDA context. Jobs run in order and stop on the first error. Use `--profile` to see where time goes.
 
-### Scope
-
-The native C++ path supports selected templates, inheritance, virtual dispatch and library operations. Full RTTI, arbitrary STL headers and general C++ ABI compatibility remain incomplete. Choose `--cxx-backend=host` explicitly to compile an entire translation unit with the installed C++ compiler. On Windows the C backend uses LLP64 and the Microsoft x64 calling convention. The bundled C library headers are partial. SEH unwind metadata and daemon mode are unavailable on Windows.
+The native C++ path supports selected templates, containers, inheritance and virtual functions. Arbitrary STL headers, full RTTI and general C++ ABI compatibility remain incomplete. `--cxx-backend=host` explicitly delegates the entire translation unit to the installed C++ compiler. Windows uses LLP64 and the Microsoft x64 calling convention. The bundled C headers are partial. Windows SEH unwind metadata and daemon mode are unavailable.
 
 ## 日本語
 
-**NVIDIA GPUで、CPU向けのプログラムとGPU向けのカーネルをコンパイルします。** Hakua GPU Compiler（`gpucc`）は前処理、字句解析、構文解析、コード生成をCUDAコアで実行します。ファイルの読み書き、ジョブの管理、リンカーの呼び出しはホストが担当します。
+**NVIDIA GPUのCUDAコアでC・C++・CUDAをコンパイルします。** CとC++からはx86-64 CPU向けのオブジェクトを生成します。WindowsではCOFF、LinuxではELF64を使います。CUDAからはSM 86・SM 120向けのPTX、またはPTXと起動関数を収めたC++17ヘッダーを生成できます。
 
-| 入力 | 生成物 | 実行環境 |
-| --- | --- | --- |
-| C99と一部のGNU拡張 | WindowsではCOFF、LinuxではELF64 | x86-64 |
-| [C++の対応範囲](docs/cpp.md) | GPU上のCコンパイル処理を経て生成したオブジェクト | x86-64 |
-| [CUDAの対応範囲](docs/cuda.md) | PTX、またはPTXと起動関数を埋め込んだC++17ヘッダー | SM 86、SM 120 |
+前処理、字句解析、構文解析、コード生成をGPUが担当します。ファイルの読み込み、ジョブの管理、システムリンカーの呼び出しはホスト側で行います。
 
-### v0.2.1の主な変更
+### v0.2.2の変更点
 
-定義済みマクロを128本のCUDAスレッドで並列解析し、ジョブ間で作業メモリを再利用します。C++では識別子のハッシュでオーバーロード候補を絞り込みます。RTX 3080でCUDA初期化後に測った `cpp_ranges.cpp` のコンパイル時間の中央値は616 msから507 msに短縮し、オブジェクトはバイト単位で一致しました。Windows版ZIPに[Strata用のCMake連携](docs/strata.md)も同梱しました。
+- **C++テンプレート**　独立した関数本体を、型引数が1つなら4通り、2つなら16通り並列に解析します。引数とオーバーロードは宣言順に検査します。共有状態に依存する場合やワーカー数の上限を超えた場合も、宣言順に解析します。
+- **前処理**　短いソース区間ごとに最大8個の分割結果をGPU上で再利用し、再走査を減らします。キャッシュの上限は8 MiBです。
+- **CUDAとStrata**　カーネルとデバイス関数で32・64ビットのアトミック演算の一部に対応しました。[Strata連携](docs/strata.md)では同梱のZstdデコーダー、Qwenのルーティング、分割エンジンの記録処理などを選択できます。残りのビルドにはMSVCとNVCCを使います。
 
-### 主な機能
+### コンパイル方法の選び方
 
-- **CUDAファイルから必要な関数を抽出。** カーネルとデバイス補助関数を合わせて最大16件まで指定でき、引数を並列解析します。生成ヘッダーを使えば、NVCCを呼び出さずにC++からCUDA Driver API経由で起動できます。
-- **CUDAコンテキストを再利用。** 同じオプションのファイルは `--outdir` で一括処理し、条件が異なるジョブは `--next` で連結できます。ジョブは順に実行し、最初の失敗で停止します。
-- **浮動小数点の丸めを制御。** `--fp-strict` は対応する単精度・倍精度演算で非正規化数を保持し、最近接偶数丸めを使い、近似演算を拒否します。明示的なFMAは丸めを1回だけ行います。[リテラルの扱いと検証範囲](docs/cuda.md#floating-point-verification)も参照してください。
-- **WindowsでStrataをビルド。** [CMake連携](docs/strata.md)で同梱のZstdデコーダーと一部のCUDAカーネルをGPUCCに割り当てます。残りはMSVCとNVCCが担当します。Strata TerminalのGGUF検査ヘルパーには[GPUIRも併用](docs/strata.md#build-with-gpuir-as-well-as-gpucc)できます。
+同じオプションのファイルは `--outdir` でまとめます。オプションが異なるジョブは `--next` でつなぐと、同じCUDAコンテキストを再利用できます。ジョブは順番に実行され、最初のエラーで停止します。工程別の時間は `--profile` で確認できます。
 
-### 対応範囲
-
-GPU版C++はテンプレート、継承、仮想関数、標準ライブラリの一部に対応します。完全なRTTI、任意のSTLヘッダー、一般的なC++ ABIとの互換性は未完成です。`--cxx-backend=host` を明示すると、翻訳単位全体をインストール済みのC++コンパイラで処理します。Windows版CはLLP64とMicrosoft x64呼び出し規約を使います。同梱のCライブラリヘッダーは一部に限られ、WindowsではSEHの巻き戻し情報の生成と常駐モードに未対応です。
+[GPU版C++](docs/cpp.md)はテンプレート、コンテナー、継承、仮想関数の一部に対応しています。任意のSTLヘッダー、完全なRTTI、汎用C++ ABI互換は未完成です。`--cxx-backend=host` を明示すると、翻訳単位全体をインストール済みのC++コンパイラに渡します。Windows版はLLP64とMicrosoft x64呼び出し規約を使用します。同梱Cヘッダーは一部に限られ、WindowsではSEH巻き戻し情報の生成と常駐モードに未対応です。
 
 ## Quick start
 
@@ -66,7 +56,7 @@ $cc = ".\bin\gpucc.exe"
 .\answer.exe
 $LASTEXITCODE  # 42
 
-& $cc -c tests\cpp_ranges.cpp -o ranges.obj
+& $cc --profile --cxx-backend=gpu -c tests\cpp_scalar_pairs.cpp -o pairs.obj
 & $cc --device-entry=reverse_blocks -arch=sm_120 tests\ptx_kernels.cu -o reverse.ptx
 & $cc --device-entry=reverse_blocks -arch=sm_86 --emit-host tests\ptx_kernels.cu -o reverse.launch.hpp
 ```
@@ -96,17 +86,19 @@ make test
 echo $?  # 42
 ```
 
-### Verification · 検証結果
+## Verification · 検証
 
-| Windows x64 · RTX 3080 + RTX 5060 Ti | Result · 結果 |
-| --- | --- |
-| Windows CTest suite · Windows回帰試験 | 31/31 passed · 全件合格 |
-| Strata FP16 and BF16 conversions · 変換結果と領域外書き込み検査 | 0 mismatches in 786,691 values per format per GPU · 各形式・各GPUで不一致0件 |
-| Strata 0.20.0 mixed build · 混合ビルド | Linked and detected both GPUs · リンクと両GPUの認識に成功 |
+On an RTX 5060 Ti running Strata concurrently, the median warm compile of `cpp_scalar_pairs.cpp` fell from 412 to 345 ms against commit `281eee6`. Reversing the run order gave 415 and 341 ms. These figures cover one file. Each run excluded the first compile and measured four more.
 
-The Strata build began before the final signature change. Model inference and full IEEE 754 conformance remain unverified. Strata本体のビルド開始後に引数解析を更新しました。実モデルでの推論とIEEE 754への完全準拠は未検証です。
+Strata実行中のRTX 5060 Tiで、`cpp_scalar_pairs.cpp` のコンパイル時間の中央値は変更前の `281eee6` で412 ms、変更後で345 msでした。実行順を逆にした場合は変更前415 ms、変更後341 msです。初回を除く各4回の測定値で、対象はこの1ファイルです。
 
-[Preprocessing · 前処理](_docs/2026-12-30_Parallel_Macro_Parsing_Codex.md) · [C++ lookup · 関数検索](_docs/2026-12-30_GPU_CPP_Function_Lookup_Codex.md) · [CUDA test log · CUDA試験記録](_docs/2026-12-30_Parallel_PTX_Signatures_Codex.md) · [Strata build log · ビルド記録](_docs/2026-12-30_Strata_Dual_Link_Codex.md)
+The two-template fixture checks 16 ordered type pairs per function. In standalone and batch builds, all 8,224 results matched MSVC bit for bit. The RTX 3080 and RTX 5060 Ti produced identical objects for this fixture.
+
+2本の関数テンプレートでそれぞれ16通りの型の組み合わせを検査しました。単独・一括コンパイルの両方で、実行結果8,224件がMSVCとビット単位で一致しました。この試験のオブジェクトはRTX 3080とRTX 5060 Tiで同一です。
+
+[Strict floating point · 浮動小数点](docs/cuda.md#floating-point-verification) — `--fp-strict` preserves subnormals and rounds to nearest with ties to even for supported operations. Full IEEE 754 conformance and whole-model Strata inference remain unverified. 対応演算では非正規化数を保持し、最近接偶数丸めを使います。IEEE 754への完全準拠とStrataの実モデル推論は未検証です。
+
+[Measure compilation time · 性能の測り方](docs/benchmarks.md) · [C++ test record · C++検証記録](_docs/2026-12-30_CPP_Scalar_Pairs_Codex.md) · [Strata launch tests · 起動試験](_docs/2026-12-30_Strata_Split_Launchers_Codex.md)
 
 ## Further reading · 関連資料
 

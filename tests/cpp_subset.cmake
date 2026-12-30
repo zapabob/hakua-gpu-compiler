@@ -295,18 +295,24 @@ reject("struct X{int v;}; void f(){std::vector<X> v; v.insert(v.begin(),2);}" "u
 
 # Two waves exercise independent parser state, helper rotation and output ordering.
 run(0 "${compiler}" --cxx-backend=gpu -c --batch-size 3 --outdir cpp_batch
-    "${src}/cpp_diamond.cpp" "${src}/cpp_ranges.cpp" "${src}/cpp_dispatch.cpp" "${src}/cpp_templates.cpp")
-foreach(case IN ITEMS diamond ranges dispatch templates)
+    "${src}/cpp_diamond.cpp" "${src}/cpp_ranges.cpp" "${src}/cpp_dispatch.cpp" "${src}/cpp_templates.cpp"
+    "${src}/cpp_scalar_pairs.cpp")
+foreach(case IN ITEMS diamond ranges dispatch templates scalar_pairs)
   if(case STREQUAL "diamond")
     set(rename /Dgenerated=ref_generated /Ddiamond=ref_diamond /Dsecondary=ref_secondary)
   elseif(case STREQUAL "dispatch")
     set(rename /Ddispatch=ref_dispatch)
   elseif(case STREQUAL "templates")
     set(rename /Dtemplates=ref_templates)
+  elseif(case STREQUAL "scalar_pairs")
+    set(rename /Dscalar_pairs=ref_scalar_pairs)
   else()
     set(rename /Dbits=ref_bits /Dranges=ref_ranges)
   endif()
-  run(0 "${compiler}" --cxx-backend=gpu -c "${src}/cpp_${case}.cpp" -o ${case}.obj)
+  run(0 "${CMAKE_COMMAND}" -E env GPUCC_TRACE=1 "${compiler}" --cxx-backend=gpu -c "${src}/cpp_${case}.cpp" -o ${case}.obj)
+  if(case STREQUAL "scalar_pairs" AND NOT log MATCHES "template workers=32 reused=32")
+    message(FATAL_ERROR "expected both scalar matrices to run in parallel: ${log}")
+  endif()
   run(0 cl /nologo /MTd /EHsc /W4 /WX /std:c++20 /O2 /c ${rename} /Foref_${case}.obj "${src}/cpp_${case}.cpp")
   run(0 cl /nologo /MTd /W4 /WX /std:c++17 /O2 "${src}/cpp_${case}_host.cpp" ref_${case}.obj ${case}.obj)
   run(0 ./cpp_${case}_host.exe)

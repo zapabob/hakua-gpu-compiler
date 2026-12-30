@@ -37,8 +37,11 @@ RTTI, ranges, smart pointers and a vector of owning objects. The
 Use `.cpp`, `.cc` or `.cxx` sources with Arch D. Pass `-c --outdir <dir>`
 to compile multiple sources in parallel. Each wave accepts up to 96 inputs.
 After preprocessing and lexing, GPU warps index candidate template IDs.
-For a free function template with one type parameter, the GPU can parse
-independent bodies for `int`, `unsigned`, `float` and `double` concurrently.
+For a free function template with one or two type parameters, the GPU can
+parse independent bodies for `int`, `unsigned`, `float` and `double` concurrently.
+Two type parameters reserve 16 workers, covering every ordered pair.
+Each declaration has a contiguous range of workers. The ordered parser
+locates that range once and uses both type codes to select a result.
 The ordered parser still checks signatures and overloads. It reuses a body
 only when the source position, parameter and specialisation match and the
 body needs no shared state. Calls such as `twice<T>(x)` resolve the enclosing
