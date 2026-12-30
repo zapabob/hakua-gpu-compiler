@@ -29,6 +29,12 @@ if(BUILD_TESTING)
     add_test(NAME strict_bits_${sm} COMMAND fp_reference "${strict_ptx}" "${sm}")
     set_tests_properties(strict_emit_${sm} PROPERTIES FIXTURES_SETUP strict_${sm})
     set_tests_properties(strict_bits_${sm} PROPERTIES FIXTURES_REQUIRED strict_${sm} SKIP_RETURN_CODE 77)
+    set(strict_nvcc_ptx "${CMAKE_CURRENT_BINARY_DIR}/strict_nvcc_${sm}.ptx")
+    add_test(NAME strict_nvcc_emit_${sm} COMMAND gpucc --fp-strict --fp-literals=nvcc -arch=sm_${sm}
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/fp_ops.cu" -o "${strict_nvcc_ptx}")
+    add_test(NAME strict_nvcc_bits_${sm} COMMAND fp_reference "${strict_nvcc_ptx}" "${sm}" nvcc)
+    set_tests_properties(strict_nvcc_emit_${sm} PROPERTIES FIXTURES_SETUP strict_nvcc_${sm})
+    set_tests_properties(strict_nvcc_bits_${sm} PROPERTIES FIXTURES_REQUIRED strict_nvcc_${sm} SKIP_RETURN_CODE 77)
     set(ptx "${CMAKE_CURRENT_BINARY_DIR}/kernels_${sm}.ptx")
     add_test(NAME ptx_emit_${sm} COMMAND gpucc --ptx -arch=sm_${sm}
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/ptx_kernels.cu" -o "${ptx}")

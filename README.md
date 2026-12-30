@@ -59,7 +59,7 @@ Use `--next` between independent jobs to reuse one CUDA context. Each job has it
 .\build-win\gpucc.exe -c tests\win64_min.c -o build-win\tiny.obj --next -c tests\cpp_ranges.cpp -o build-win\ranges.obj --next --fp-strict tests\fp_ops.cu -o build-win\ops.ptx
 ```
 
-For CUDA binary32 arithmetic, `--fp-strict` requests round-to-nearest, ties-to-even, preserves subnormals and rejects approximate maths. Explicit `fmaf` still rounds once. See [floating-point verification](docs/cuda.md#floating-point-verification) for the scope and limitations.
+For CUDA binary32 and binary64 arithmetic, `--fp-strict` requests round-to-nearest, ties-to-even, preserves subnormals and rejects approximate maths. Explicit `fmaf` and `fma` round once. Strict mode rounds literals directly. Add `--fp-literals=nvcc` to round decimal float literals via binary64 as observed with NVCC 13.5. See [floating-point verification](docs/cuda.md#floating-point-verification) for the scope and limitations.
 
 ### Build Strata on Windows
 
@@ -135,7 +135,7 @@ GPU 版 C++ と CUDA は一度に最大 96 ファイルを処理します。メ�
 .\build-win\gpucc.exe -c tests\win64_min.c -o build-win\tiny.obj --next -c tests\cpp_ranges.cpp -o build-win\ranges.obj --next --fp-strict tests\fp_ops.cu -o build-win\ops.ptx
 ```
 
-CUDA の単精度演算では、`--fp-strict` で最近接偶数丸めを指定し、非正規化数を保持して近似演算を拒否します。明示した `fmaf` は丸めを 1 回だけ行います。[浮動小数点の検証範囲](docs/cuda.md#floating-point-verification)も参照してください。
+CUDA の単精度・倍精度演算では、`--fp-strict` で最近接偶数丸めを指定し、非正規化数を保持して近似演算を拒否します。明示した `fmaf` と `fma` は丸めを 1 回だけ行います。定数は指定された精度へ直接丸めます。NVCC 13.5 で観測した挙動に合わせて単精度の十進定数を倍精度経由で丸めるには、`--fp-literals=nvcc` を併用します。[浮動小数点の検証範囲](docs/cuda.md#floating-point-verification)も参照してください。
 
 ### Windows で Strata をビルドする
 

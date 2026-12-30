@@ -128,7 +128,7 @@ bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, i
         if (entries.externalMath)
             for (const char* name:{"tanhf","logf","fast_expf","expf"})
                 header+=std::string(".extern .func (.param .b32 result) gpucc_math_")+name+"(.param .b32 arg);\n";
-        if (host.dynamic) header+=".extern .shared .align 4 .b8 $gpucc_dynamic[];\n";
+        if (host.dynamic) header+=".extern .shared .align "+std::to_string(host.dynamic)+" .b8 $gpucc_dynamic[];\n";
         for (unsigned i=0;i<host.count;++i) {
             const Slice& slice=info[job++];
             const char* data=chunk.data()+slice.offset;

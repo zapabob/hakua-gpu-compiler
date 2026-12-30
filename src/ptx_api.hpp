@@ -5,6 +5,7 @@ struct PtxEntries {
     unsigned count;
     bool externalMath;
     bool strict;
+    bool nvccLiterals;
     bool contract;
     char names[16][96];
 };

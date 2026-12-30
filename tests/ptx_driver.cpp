@@ -133,6 +133,14 @@ int main(int argc, char** argv) {
         invoke_volume(module,1,{32,32,2},0,nullptr,out)!=CUDA_ERROR_INVALID_VALUE ||
         invoke_volume(module,1,{1,1,65},0,nullptr,out)!=CUDA_ERROR_INVALID_VALUE) return 1;
 #endif
+#ifdef GPUCC_HEADER
+    if (invoke_reverse64(module,1,64,4,nullptr,out,0.5)!=CUDA_ERROR_INVALID_VALUE) return 1;
+    DRIVER(launch_reverse_double(module,out,0.5));
+    DRIVER(cuCtxSynchronize());
+    std::vector<double> reversed64(64);
+    for (int i=0;i<64;++i) reversed64[i]=63.5-i;
+    verify(out,reversed64,"dynamic double");
+#endif
     DRIVER(cuMemFree(out));
     DRIVER(cuMemFree(y));
     DRIVER(cuMemFree(x));

@@ -135,6 +135,7 @@ static void print_usage(FILE* fp) {
         "  --emit-host            Emit C++17 Driver API wrappers with embedded PTX (.launch.hpp)\n"
         "  --device-entry=NAME    Extract a named global kernel (repeat for multiple entries)\n"
         "  --external-math        Use external GPU math functions for named kernels\n"
+        "  --fp-literals=nvcc     with --fp-strict, round decimal float via double\n"
         "  --fp-strict            PTX round-to-nearest, no contraction or approximate math\n"
         "  --fp-contract=fast     Allow PTX fused multiply-accumulate for += products\n"
         "  --device-only          Emit PTX from device definitions, skipping host code\n"
@@ -204,6 +205,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             opt.cpp_std=a.substr(5);
             continue;
         }
+        if (a=="--fp-literals=nvcc") { opt.entries.nvccLiterals=true; continue; }
         if (a=="--fp-strict") { opt.entries.strict=true; continue; }
         if (a=="--fp-contract=fast") { opt.entries.contract=true; continue; }
         if (a=="--external-math") { opt.entries.externalMath=true; continue; }
@@ -295,6 +297,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             !(opt.entries.count && has_suffix(input,".hip.cpp"))) opt.cpp=true;
     if (opt.entries.contract && (!opt.ptx_sm || opt.entries.strict)) {
         fprintf(stderr,"gpucc: --fp-contract=fast requires CUDA input without --fp-strict\n");
+        return false;
+    }
+    if (opt.entries.nvccLiterals && !opt.entries.strict) {
+        fprintf(stderr,"gpucc: --fp-literals=nvcc requires --fp-strict\n");
         return false;
     }
     if (opt.entries.strict && (!opt.ptx_sm || opt.entries.externalMath)) {

@@ -25,13 +25,13 @@ transfer. The host restores declaration order and writes one module per input. `
 
 - Kernels use `__global__ void` with plain names, optionally `extern "C"`. Define scalar `__device__` helpers before their callers. Overloads and recursion are unsupported.
 - Device helpers accept `__forceinline__` as a hint. PTX calls can remain.
-  The GPU path emits `fmaf`, `fminf`, `fmaxf` and `__shfl_xor_sync` for
-  32-bit values. Use integral masks and an optional literal shuffle width
+  Use `sqrtf`, `fmaf`, `fminf` and `fmaxf` for binary32. The unsuffixed
+  forms take binary64. `__shfl_xor_sync` handles 32-bit values. Use integral masks and an optional literal shuffle width
   of 1, 2, 4, 8, 16 or 32. All lanes named by the mask must participate.
-- Values use 32-bit `int`, `unsigned` or `float`. Use an `f` suffix on floating literals. Kernel pointers support one-dimensional subscripts. Static `__shared__` arrays use constant lengths and top-level `__syncthreads()` barriers.
+- Values use 32-bit `int`, `unsigned` and `float`, or 64-bit `double`. An `f` suffix selects binary32. Unsuffixed floating literals select binary64. Kernel pointers support one-dimensional subscripts. Static `__shared__` arrays use constant lengths and top-level `__syncthreads()` barriers.
 - Expressions support arithmetic and comparisons. Statements include initialized locals, assignment, `if/else`, return and integer `for` loops with `++` or `+=` updates. Built-ins expose all three axes of threadIdx, blockIdx, blockDim and gridDim.
-- Use `extern __shared__ int tile[];` for per-block dynamic storage. Unsized `int`, `unsigned` and `float` arrays share one 4-byte-aligned base. The caller must allocate enough bytes for **all** accessed indices.
-- A void host wrapper can contain a sequence of `kernel<<<grid, block[, bytes[, stream]]>>>(args);` calls to earlier definitions. Pass named arguments. Grid and block sizes accept scalars, `dim3(x[, y[, z]])` expressions, named `dim3` parameters and local constructor declarations. Missing axes default to one. Read `.x`, `.y` and `.z` in launch arithmetic. Use `sizeof(int)`, `sizeof(unsigned)` or `sizeof(float)` to calculate byte counts. Use `cudaStream_t` or `CUstream` parameters for streams, or zero for the default stream. Plain PTX retains launches as comments.
+- Use `extern __shared__ int tile[];` for per-block dynamic storage. Unsized arrays share one base, aligned to eight bytes if any uses `double` and four otherwise. The caller must allocate enough bytes for **all** accessed indices.
+- A void host wrapper can contain a sequence of `kernel<<<grid, block[, bytes[, stream]]>>>(args);` calls to earlier definitions. Pass named arguments. Grid and block sizes accept scalars, `dim3(x[, y[, z]])` expressions, named `dim3` parameters and local constructor declarations. Missing axes default to one. Read `.x`, `.y` and `.z` in launch arithmetic. Use `sizeof(int)`, `sizeof(unsigned)`, `sizeof(float)` or `sizeof(double)` to calculate byte counts. Use `cudaStream_t` or `CUstream` parameters for streams, or zero for the default stream. Plain PTX retains launches as comments.
 - Limits per input are 64 definitions and 16 named parameters per definition. Each function has 64 live names, 512 virtual register indices and 64 KiB of generated text before embedding. Diagnostics refer to preprocessed token positions. CUDA runtime headers, general C++ and device-side launches are outside this subset.
 
 ### Device definitions in a mixed source file
@@ -54,8 +54,7 @@ and `uint8_t*` or `uint16_t*` global pointers. Narrow loads promote to `int`.
 A local pointer may alias a compatible global pointer plus an element offset.
 Kernels can use literal `constexpr int` namespace constants, signed 64-bit
 index arithmetic, unsigned 64-bit `std::size_t`, integer shifts and bitwise AND, scalar casts and `+=`,
-and `__half2float(__ushort_as_half(bits))`. Shared arrays and device helper
-signatures retain their original 32-bit limits.
+and `__half2float(__ushort_as_half(bits))`. Shared arrays and device helpers also support `double`, but exclude 64-bit integers.
 
 For a `template<int N> __global__ void k(...)` definition the GPU indexes
 literal launches such as `k<256><<<...>>>(...)` later in the same file.
@@ -116,17 +115,17 @@ for context setup and result checks.
 
 ## Floating-point verification
 
-Use `--fp-strict` for the supported CUDA binary32 operations. The emitter
+Use `--fp-strict` for the supported CUDA binary32 and binary64 operations. The emitter
 uses explicit round-to-nearest-even addition, subtraction, multiplication,
 division and square root, without FTZ. It keeps a multiply followed by an
-addition separate. Use `fmaf` to request one rounding. The optional
+addition separate. Use `fmaf` or `fma` to request one rounding. The optional
 `--fp-contract=fast` contracts a direct product in a compound addition and
 conflicts with strict mode. Approximate rsqrtf, expf, __expf, logf and tanhf
 are rejected in strict mode. The separate `--external-math` integration
 needs a CUDA device library and is incompatible with strict mode.
 
 Run `ctest --test-dir build-win -R strict_ -V`. On each available GPU the
-test compares 65,536 binary32 input triples across seven operations against
+test compares 65,536 triples per precision across seven binary32 outputs and nine binary64 outputs against
 NVCC with `--fmad=false --ftz=false --prec-div=true --prec-sqrt=true`.
 Win64 tests compare five arithmetic expressions from GPU-compiled C and
 C++ with MSVC `/fp:strict` for binary32 and binary64. Tests include
@@ -135,5 +134,19 @@ signed zeros, subnormals, infinities and NaNs and compare the actual bits.
 These checks cover execution results for those inputs. They do not promise
 identical object files, correctly rounded transcendental functions, every
 NaN payload on every architecture, floating-point exception flags, or
-runtime changes to rounding direction. The CUDA subset does not offer
-general binary64 arithmetic.
+runtime changes to rounding direction.
+
+### Rounding CUDA constants
+
+With `--fp-strict`, the GPU parses decimal and hexadecimal literals as
+integer ratios and rounds directly to the selected format, ties to even.
+This also applies at the subnormal boundary. The default lexer outside
+this mode still uses floating-point intermediates.
+
+In our CUDA 13.5 build, NVCC evaluated `1.000000059604644775390626f`
+as binary32 `0x3f800000`. The exact value lies just above the midpoint,
+so direct rounding gives `0x3f800001`. For comparison builds, use
+`--fp-strict --fp-literals=nvcc` to round decimal float literals via
+binary64. Hexadecimal literals still round directly. CTest compares ten
+constants against fixed IEEE bit patterns in strict mode and against
+the installed NVCC in compatibility mode. Other toolchains may differ.

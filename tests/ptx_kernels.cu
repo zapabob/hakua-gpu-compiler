@@ -97,3 +97,15 @@ __global__ void warp_pairs(const float* input, float* output) {
     float distant = __shfl_xor_sync(0xffffffffu, input[i], 16);
     output[i] = clamp_product(peer) + distant;
 }
+
+__global__ void reverse64(double* out, double offset) {
+    extern __shared__ double work[];
+    int i=threadIdx.x;
+    work[i]=offset+i;
+    __syncthreads();
+    out[i]=work[63-i];
+}
+
+void reverse_double(double* out, double offset) {
+    reverse64<<<1,64,64*sizeof(double)>>>(out,offset);
+}
