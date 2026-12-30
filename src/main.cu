@@ -134,7 +134,7 @@ static void print_usage(FILE* fp) {
         "  .cpp, .cc, .cxx        Experimental C++ subset, one translation unit (Arch D)\n"
         "  --emit-host            Emit C++17 Driver API wrappers with embedded PTX (.launch.hpp)\n"
         "  --device-entry=NAME    Extract a named global kernel (repeat for multiple entries)\n"
-        "  --external-math        Use external GPU math functions for named kernels\n"
+        "  --external-math        Use external GPU math functions for device code\n"
         "  --fp-literals=nvcc     with --fp-strict, round decimal float via double\n"
         "  --fp-strict            PTX round-to-nearest, no contraction or approximate math\n"
         "  --fp-contract=fast     Allow PTX fused multiply-accumulate for += products\n"
@@ -307,8 +307,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         fprintf(stderr,"gpucc: --fp-strict requires CUDA input without --external-math\n");
         return false;
     }
-    if (opt.entries.externalMath && !opt.entries.count) {
-        fprintf(stderr,"gpucc: --external-math requires --device-entry\n");
+    if (opt.entries.externalMath && !opt.entries.count && !opt.device_only) {
+        fprintf(stderr,"gpucc: --external-math requires --device-entry or --device-only\n");
         return false;
     }
     if (opt.host_cpp && !opt.cpp) {

@@ -148,6 +148,14 @@ int main(int argc, char** argv) {
     for (int i=0;i<64;++i)
         local[i]=i==0?10.0:i%4==0?i+0.5:i%4==1?i+1.5:i%4==2?0:10.5;
     verify(out,local,"conditional local array");
+    void* spaces[]={&out};
+    run(module,"pointer_spaces",1,1,64,1,spaces);
+    std::vector<float> pointers(64);
+    for (int i=0;i<64;++i) {
+        float value=9+63-i+(i==0?1:7+i)+9;
+        pointers[i]=value+2+(i==0?1:value);
+    }
+    verify(out,pointers,"shared, local and global helper pointers");
     DRIVER(cuMemFree(out));
     DRIVER(cuMemFree(y));
     DRIVER(cuMemFree(x));

@@ -161,17 +161,20 @@ fixtures does not establish reproducibility for arbitrary model inputs.
 ## Gated DeltaNet preprocessing
 
 Add `-DGPUCC_STRATA_GDN=ON` to the unified configuration. This setting
-is independent of `GPUCC_STRATA_ENTRIES`. GPUCC reads `conv_silu` and
-`gate_softplus` from the engine's original `native_gdn_preprocess.cu`.
-The first kernel holds a four-sample history in a per-thread array. The
-second bypasses the exponential and logarithm above the softplus threshold.
-The original host code and other kernels retain their source compile options.
+is independent of `GPUCC_STRATA_ENTRIES`. GPUCC parses the complete
+device module in the engine's original `native_gdn_preprocess.cu`.
+It emits all five kernels. `conv_silu` uses per-thread history,
+`gate_softplus` skips the transcendental calls above its threshold,
+`beta_sigmoid` updates an array in place, and `l2_norm` and `out_norm`
+reduce across eight warps through a shared scratch array. GPUCC inlines
+the three device helpers. NVCC still assembles the inline PTX and
+compiles the original host launchers with their source options.
 
 Run `cmake --build build-win/dual --target gpucc_gdn_check -j1` to compare
 the inline PTX against the original NVCC bodies on each visible test card.
-This test checks history writes, raw output, SiLU, softplus and untouched
-tail elements. Both sides use the same non-contracting NVCC settings and
-toolkit `expf` and `log1pf` functions. These two calls require
+This test checks all five kernels directly and via the Strata API with
+a non-default stream, including zero rows and untouched tail elements. Both sides use the same non-contracting NVCC settings and
+toolkit `expf`, `log1pf` and `rsqrtf` functions. These calls require
 `--external-math`. This check does not imply equivalence to the upstream
 `--use_fast_math` build or correctly rounded transcendental functions.
 

@@ -120,3 +120,28 @@ __global__ void conditional_local(double* output, const float* absent) {
     values[3]=__fadd_rn(extra,0.5f);
     output[i]=i<64 ? (i==0 ? extra : values[i & 3]) : absent[i];
 }
+
+__device__ float pointer_load(const float* values, int i) {
+    return values[i];
+}
+
+__device__ __forceinline__ float pointer_exchange(float* values, int i) {
+    float v=pointer_load(values,i);
+    values[i]=v+2.0f;
+    if (i==0) return 1.0f;
+    return v;
+}
+
+__global__ void pointer_spaces(float* output) {
+    __shared__ float tile[64];
+    int i=threadIdx.x;
+    float values[2]={3.0f,7.0f};
+    float v=pointer_exchange(values,1);
+    tile[i]=v+i;
+    __syncthreads();
+    float previous=pointer_exchange(tile,i);
+    __syncthreads();
+    output[i]=pointer_load(tile,63-i)+previous+values[1];
+    float before=pointer_exchange(output,i);
+    output[i]=output[i]+before;
+}

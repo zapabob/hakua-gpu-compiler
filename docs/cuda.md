@@ -23,8 +23,14 @@ independently for each input and emits PTX 8.7 in parallel across functions
 and files. One 256-thread block per function packs the result for a bulk
 transfer. The host restores declaration order and writes one module per input. `ptxas` is used for validation. See [the CUDA examples](../tests/ptx_kernels.cu) for the supported syntax.
 
-- Kernels use `__global__ void` with plain names, optionally `extern "C"`. Define scalar `__device__` helpers before their callers. Overloads and recursion are unsupported.
-- Device helpers accept `__forceinline__` as a hint. PTX calls can remain.
+- Kernels use `__global__ void` with plain names, optionally `extern "C"`. Define scalar-returning `__device__` helpers before their callers. Overloads and recursion are unsupported.
+- Device helpers can take typed pointers to global, shared and thread-local
+  arrays. Pass a named pointer or array, preserving the element type and
+  const qualification. The emitter uses generic addresses inside the helper.
+  Ordinary calls use PTX functions. `__forceinline__` expands the body at
+  the call site with a private variable scope and return label. The maximum
+  inline depth is eight, subject to the per-function budgets below. A
+  helper containing a barrier must be called by the entire block.
   Use `sqrtf`, `fmaf`, `fminf` and `fmaxf` for binary32. The unsuffixed
   forms take binary64. `__shfl_xor_sync` handles 32-bit values. Use integral masks and an optional literal shuffle width
   of 1, 2, 4, 8, 16 or 32. All lanes named by the mask must participate.
@@ -130,7 +136,8 @@ addition separate. Use `fmaf` or `fma` to request one rounding. The optional
 `--fp-contract=fast` contracts a direct product in a compound addition and
 conflicts with strict mode. Approximate rsqrtf, expf, __expf, logf and tanhf
 are rejected in strict mode. The separate `--external-math` integration
-needs a CUDA device library and is incompatible with strict mode.
+requires either `--device-only` or named device entries. It needs a CUDA
+device library and is incompatible with strict mode.
 
 Run `ctest --test-dir build-win -R strict_ -V`. On each available GPU the
 test compares 65,536 triples per precision across seven binary32 outputs and nine binary64 outputs against

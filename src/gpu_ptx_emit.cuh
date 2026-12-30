@@ -23,6 +23,7 @@ struct Decl {
 struct Function {
     unsigned name, begin, end, argc, templateParam, templateArg, threads;
     Role role;
+    bool forceInline;
     Type result;
     unsigned dynamic; // minimum bytes and alignment
     Decl args[MaxArgs];
@@ -130,7 +131,7 @@ struct Cursor {
         if (match("__global__")) f.role = Kernel;
         else if (match("__device__")) f.role = Helper;
         else f.role = Launcher;
-        if (!take(TK_INLINE)) match("__forceinline__");
+        if (!take(TK_INLINE)) f.forceInline=match("__forceinline__");
         f.result = type();
         if (f.result>=I64) fail("unsupported device return width");
         if ((f.role == Helper) == (f.result == Void))
@@ -153,7 +154,6 @@ struct Cursor {
                     fail("expected kernel long long scalar or narrow pointer");
                 if (d.type==Dim && (f.role!=Launcher || d.space!=Scalar)) fail("expected host dim3 parameter");
                 if (d.type==Stream && (f.role!=Launcher || d.space!=Scalar)) fail("expected host stream handle");
-                if (f.role == Helper && d.space != Scalar) fail("helper parameters must be scalars");
                 for (unsigned i=0;i<f.argc;++i)
                     if (same(f.args[i].name,d.name)) fail("duplicate parameter");
                 f.args[f.argc++] = d;
@@ -229,6 +229,7 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
     Cursor c{ts,&m->error,tu.tok_start,ts.total_tokens};
     unsigned scopes[16]={ts.total_tokens}, level=0;
     bool namespaceBody=false;
+    m->externalMath=entries.externalMath;
     m->strict=entries.strict;
     m->nvccLiterals=entries.nvccLiterals;
     m->contract=entries.contract;
@@ -242,7 +243,6 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
             if (!c.ok()) return;
         }
         m->count=m->kernels=entries.count;
-        m->externalMath=entries.externalMath;
         m->sm=sm;
         return;
     }
@@ -374,6 +374,7 @@ struct Emitter : Cursor {
     const Function* fn;
     char* text;
     unsigned used, nextReg, nvars, label, sharedBytes;
+    unsigned scopeBase, inlineDepth, returnReg, returnLabel;
     struct Product { unsigned reg, left, right, begin, end; } product;
     bool emitHost;
     Variable vars[MaxVars];
@@ -408,14 +409,14 @@ struct Emitter : Cursor {
         return type==U64 ? ".u64" : type==I64 ? ".s64" : type==Double ? ".f64" : type==Float ? ".f32" : type==UInt ? ".u32" : ".s32";
     }
     __device__ Variable* lookup(unsigned id) {
-        for (unsigned i=nvars;i>0;--i) if (same(vars[i-1].decl.name,id)) return &vars[i-1];
+        for (unsigned i=nvars;i>scopeBase;--i) if (same(vars[i-1].decl.name,id)) return &vars[i-1];
         fail("unknown variable");
         return nullptr;
     }
     __device__ void bind(Decl d, unsigned r) {
         if (fn->templateParam && same(fn->templateParam,d.name)) fail("shadowed template parameter");
         if (nvars == MaxVars) { fail("too many variables"); return; }
-        for (unsigned i=0;i<nvars;++i)
+        for (unsigned i=scopeBase;i<nvars;++i)
             if (same(vars[i].decl.name,d.name)) { fail("duplicate or shadowed variable"); return; }
         vars[nvars++] = {d,r};
     }
@@ -539,7 +540,7 @@ struct Emitter : Cursor {
             reg(r); comma(a.reg); comma(b.reg); finish();
             return {Float,r};
         }
-        if (word(id,"log1pf") || word(id,"expf") || word(id,"__expf") || word(id,"logf") || word(id,"tanhf")) {
+        if ((module->externalMath && word(id,"rsqrtf")) || word(id,"log1pf") || word(id,"expf") || word(id,"__expf") || word(id,"logf") || word(id,"tanhf")) {
             if (module->strict) { fail("approximate math unavailable with --fp-strict"); return {}; }
             Value a=convert(expression(0,depth+1),Float);
             require(TK_RPAREN,"expected end of math argument");
@@ -553,7 +554,7 @@ struct Emitter : Cursor {
                 write("{ .param .b32 arg, result;\n");
                 write("st.param.b32 [arg], "); reg(a.reg); finish();
                 write("call (result), gpucc_math_");
-                write(word(id,"log1pf")?"log1pf":word(id,"tanhf")?"tanhf":word(id,"logf")?"logf":
+                write(word(id,"rsqrtf")?"rsqrtf":word(id,"log1pf")?"log1pf":word(id,"tanhf")?"tanhf":word(id,"logf")?"logf":
                       word(id,"__expf")?"fast_expf":"expf");
                 write(", (arg);\nld.param.b32 "); reg(r); write(", [result];\n}\n");
             } else if (word(id,"tanhf")) {
@@ -659,15 +660,66 @@ struct Emitter : Cursor {
         unsigned args[MaxArgs];
         for (unsigned i=0;i<f->argc;++i) {
             if (i) require(TK_COMMA,"expected another argument");
-            args[i]=convert(expression(0,depth+1),f->args[i].type).reg;
+            const Decl& param=f->args[i];
+            if (param.space==Scalar) args[i]=convert(expression(0,depth+1),param.type).reg;
+            else {
+                unsigned arg=identifier();
+                if (!ok()) return {};
+                auto* v=lookup(arg);
+                if (!v || v->decl.space==Scalar || v->decl.type!=param.type ||
+                    (v->decl.readonly && !param.readonly)) {
+                    fail("incompatible device pointer argument"); return {};
+                }
+                // Helper pointers use generic addressing, including when
+                // forwarded through another helper. Kernel params are global.
+                args[i]=v->reg;
+                if (v->decl.space!=Global || fn->role==Kernel) {
+                    unsigned addr=fresh();
+                    write(v->decl.space==Shared?"cvta.shared.u64 ":
+                          v->decl.space==Local?"cvta.local.u64 ":"cvta.global.u64 ");
+                    reg(addr,'d'); comma(v->reg,U64); finish();
+                    args[i]=addr;
+                }
+            }
             if (!ok()) return {};
         }
         require(TK_RPAREN,"wrong device argument count");
         unsigned r=fresh();
-        write("call.uni ("); reg(r,bank(f->result)); write("), "); name(id); write(", (");
-        for (unsigned i=0;i<f->argc;++i) { if(i) write(", "); reg(args[i],bank(f->args[i].type)); }
+        if (f->forceInline) return inline_call(f,args,r);
+        write("call ("); reg(r,bank(f->result)); write("), "); name(id); write(", (");
+        for (unsigned i=0;i<f->argc;++i) { if(i) write(", "); reg(args[i],f->args[i].space==Scalar?bank(f->args[i].type):'d'); }
         write(");\n");
         return {f->result,r};
+    }
+    // Emit into the caller's register and label sequence. Only the
+    // lexical scope and return continuation are local to this call.
+    __device__ __noinline__ Value inline_call(const Function* callee,const unsigned* args,unsigned result) {
+        if (inlineDepth>=8) { fail("inline nesting exceeds 8"); return {}; }
+        const Function* caller=fn;
+        unsigned resume=pos, limit=end, base=scopeBase, saved=nvars;
+        unsigned prevReg=returnReg, prevLabel=returnLabel;
+        fn=callee;
+        pos=fn->begin; end=fn->end;
+        scopeBase=nvars;
+        ++inlineDepth;
+        returnReg=result; returnLabel=label++;
+        for (unsigned i=0;i<fn->argc && ok();++i) {
+            const Decl& d=fn->args[i];
+            unsigned dest=fresh();
+            move(dest,{d.space==Scalar?d.type:U64,args[i]});
+            bind(d,dest);
+        }
+        bool returned=false;
+        while (pos<end && ok()) {
+            returned=kind()==TK_RETURN;
+            statement(0);
+        }
+        if (!returned) fail("device helper requires a final return");
+        mark(returnLabel);
+        --inlineDepth;
+        returnReg=prevReg; returnLabel=prevLabel;
+        fn=caller; pos=resume; end=limit; scopeBase=base; nvars=saved;
+        return {callee->result,result};
     }
     __device__ Value primary(unsigned depth) {
         if (take(TK_LPAREN)) {
@@ -746,7 +798,7 @@ struct Emitter : Cursor {
             if (tok>=fn->name || module->scopeEnd[i]<=fn->name || !same(tok,id)) continue;
             for (unsigned j=i+1;j<module->nconstants;++j)
                 if (module->constants[j]<fn->name && module->scopeEnd[j]>fn->name && same(module->constants[j],id)) fail("ambiguous constant");
-            for (unsigned j=0;j<nvars;++j)
+            for (unsigned j=scopeBase;j<nvars;++j)
                 if (same(vars[j].decl.name,id)) fail("shadowed constant");
             unsigned saved=pos;
             pos=tok+2;
@@ -764,7 +816,8 @@ struct Emitter : Cursor {
         }
         if (v->decl.space==Scalar) return {v->decl.type,v->reg};
         unsigned ptr=address(*v,depth), r=fresh();
-        write(v->decl.space==Local ? (wide(v->decl.type)?"ld.local.b64 ":"ld.local.b32 ") :
+        write(fn->role==Helper && v->decl.space==Global ? (wide(v->decl.type)?"ld.b64 ":"ld.b32 ") :
+              v->decl.space==Local ? (wide(v->decl.type)?"ld.local.b64 ":"ld.local.b32 ") :
               v->decl.type==U8?"ld.global.u8 ":v->decl.type>=U16?"ld.global.u16 ":
               v->decl.type==Double ? (v->decl.space==Global ? "ld.global.b64 " : "ld.shared.b64 ") :
                   v->decl.space==Global ? "ld.global.b32 " : "ld.shared.b32 ");
@@ -1027,7 +1080,8 @@ struct Emitter : Cursor {
         if (v->decl.space==Scalar) {
             move(v->reg,a); return;
         } else {
-            write(v->decl.space==Local ? (wide(v->decl.type)?"st.local.b64 [":"st.local.b32 [") :
+            write(fn->role==Helper && v->decl.space==Global ? (wide(v->decl.type)?"st.b64 [":"st.b32 [") :
+                  v->decl.space==Local ? (wide(v->decl.type)?"st.local.b64 [":"st.local.b32 [") :
                   v->decl.type==U8?"st.global.u8 [":v->decl.type>=U16?"st.global.u16 [":
                   v->decl.type==Double ? (v->decl.space==Global ? "st.global.b64 [" : "st.shared.b64 [") :
                   v->decl.space==Global ? "st.global.b32 [" : "st.shared.b32 [");
@@ -1039,7 +1093,7 @@ struct Emitter : Cursor {
         Value test{};
         Variable* ptr=nullptr;
         if (kind()==TK_IDENT && pos+1<end && ts.d_kind[pos+1]==TK_RPAREN)
-            for (unsigned j=0;j<nvars;++j)
+            for (unsigned j=scopeBase;j<nvars;++j)
                 if (vars[j].decl.space==Global && same(pos,vars[j].decl.name)) ptr=&vars[j];
         if (ptr) { test={U64,ptr->reg}; ++pos; }
         else test=expression(0,0);
@@ -1146,10 +1200,12 @@ struct Emitter : Cursor {
         } else if (take(TK_RETURN)) {
             if (fn->role==Helper) {
                 Value a=convert(expression(0,0),fn->result);
-                write(wide(a.type)?"mov.b64 retval":"mov.b32 retval"); comma(a.reg,a.type); finish();
+                if (inlineDepth) move(returnReg,a);
+                else { write(wide(a.type)?"mov.b64 retval":"mov.b32 retval"); comma(a.reg,a.type); finish(); }
             }
             require(TK_SEMI,"expected ';' after return");
-            write("ret;\n");
+            if (inlineDepth) jump(returnLabel);
+            else write("ret;\n");
         } else if (kind()==TK_CONST || kind()==TK_INT_KW || kind()==TK_FLOAT_KW || kind()==TK_DOUBLE ||
                    kind()==TK_LONG || word(pos,"int32_t") || word(pos,"std") || word(pos,"size_t") || word(pos,"int64_t") || word(pos,"uint32_t") ||
                    word(pos,"uint8_t") || word(pos,"uint16_t") || kind()==TK_EXTERN || kind()==TK_UNSIGNED || word(pos,"__shared__")) declaration(depth);

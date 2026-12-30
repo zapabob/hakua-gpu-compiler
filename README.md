@@ -71,7 +71,7 @@ The [Strata guide](docs/strata.md) explains how to use gpucc without editing the
 | --- | --- |
 | `GPUCC_STRATA_S2=ON` | S2 dequantisation and matrix–vector multiplication |
 | `GPUCC_STRATA_NORM=ON` | Two weighted RMSNorm specialisations |
-| `GPUCC_STRATA_GDN=ON` | Gated DeltaNet convolution, SiLU and softplus |
+| `GPUCC_STRATA_GDN=ON` | All five Gated DeltaNet preprocessing kernels |
 | `GPUCC_STRATA_ENTRIES=ON` | Two Hy4 kernels and five NCX kernels from the original mixed source files |
 
 The last option separates the seven kernel bodies from the large host files. Editing a body without changing its declaration lets Ninja reuse the host object. MSVC and NVCC still compile the remaining code. A clean Strata build can take considerably longer than an incremental one.
@@ -150,7 +150,7 @@ CUDA の単精度・倍精度演算では、`--fp-strict` で最近接偶数丸�
 | --- | --- |
 | `GPUCC_STRATA_S2=ON` | S2 の逆量子化と行列ベクトル積 |
 | `GPUCC_STRATA_NORM=ON` | 重み付き RMSNorm の特殊化 2 種類 |
-| `GPUCC_STRATA_GDN=ON` | Gated DeltaNet の畳み込み、SiLU、ソフトプラス |
+| `GPUCC_STRATA_GDN=ON` | Gated DeltaNet 前処理の全 5 カーネル |
 | `GPUCC_STRATA_ENTRIES=ON` | 元の Hy4 ファイルから 2 本、NCX ファイルから 5 本のカーネル |
 
 最後の設定では、カーネル 7 本の本体を大きなホストファイルから分離します。宣言を変えずに本体だけを編集した場合、Ninja はホスト側のオブジェクトを再利用できます。残りの処理には MSVC と NVCC を使うため、初回は差分ビルドより時間がかかります。

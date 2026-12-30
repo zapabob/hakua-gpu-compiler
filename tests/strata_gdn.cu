@@ -60,11 +60,44 @@ static int verify(int device,bool viaHost) {
     reference::gate_softplus<<<grid,threads,0,stream>>>(input,dt,weights,refGate,n);
     CHECK(cudaGetLastError());
     CHECK(cudaStreamSynchronize(stream));
-    CHECK(cudaStreamDestroy(stream));
+
     int bad=compare("history",history,referenceHistory,3*stride);
     bad+=compare("raw",raw,refRaw,stride);
     bad+=compare("SiLU",silu,refSilu,stride);
     bad+=compare("softplus",gate,refGate,stride);
+    constexpr int heads=257, width=128, elements=heads*width;
+    constexpr float epsilon=1.0e-5f;
+    // Exercise zero rows and cross-warp reductions. The two in-place
+    // operators receive independent copies of the same input.
+    for (int i=0;i<width;++i) input[width+i]=0.0f;
+    for (float* dst:{raw,refRaw,silu,refSilu})
+        std::memcpy(dst,input,n*sizeof(float));
+    std::memset(gate,0x55,elements*sizeof(float));
+    std::memset(refGate,0xaa,elements*sizeof(float));
+    float factor=1.0f/std::sqrt(float(width));
+    if (viaHost) {
+        strata::kernels::native_gdn_l2_norm(raw,heads,width,epsilon,stream);
+        strata::kernels::native_gdn_beta_gate(silu,n,stream);
+        strata::kernels::native_gdn_out_norm(input,dt,weights,gate,heads,width,epsilon,stream);
+    } else {
+        gpucc_gdn::l2_norm<<<heads,256,0,stream>>>(raw,epsilon/width,factor);
+        CHECK(cudaGetLastError());
+        gpucc_gdn::beta_sigmoid<<<grid,256,0,stream>>>(silu,n);
+        CHECK(cudaGetLastError());
+        gpucc_gdn::out_norm<<<heads,256,0,stream>>>(input,dt,weights,gate,epsilon);
+        CHECK(cudaGetLastError());
+    }
+    reference::l2_norm<<<heads,256,0,stream>>>(refRaw,epsilon/width,factor);
+    CHECK(cudaGetLastError());
+    reference::beta_sigmoid<<<grid,256,0,stream>>>(refSilu,n);
+    CHECK(cudaGetLastError());
+    reference::out_norm<<<heads,256,0,stream>>>(input,dt,weights,refGate,epsilon);
+    CHECK(cudaGetLastError());
+    CHECK(cudaStreamSynchronize(stream));
+    bad+=compare("l2_norm",raw,refRaw,elements);
+    bad+=compare("beta_sigmoid",silu,refSilu,stride);
+    bad+=compare("out_norm",gate,refGate,elements);
+    CHECK(cudaStreamDestroy(stream));
     CHECK(cudaFree(buf));
     return bad!=0;
 }

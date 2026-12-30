@@ -10,6 +10,9 @@ GROUPS = {
     "gdn": {
         "conv_silu": "lllllr",
         "gate_softplus": "llllr",
+        "beta_sigmoid": "lr",
+        "l2_norm": "lff",
+        "out_norm": "llllf",
     },
     "hy4": {
         "k_hy4_arch_probe": "l",
@@ -100,9 +103,13 @@ def main() -> None:
         defs[name] = (match, end)
     ptx = args.output.with_suffix(".ptx")
     sm = 120 if args.group == "ncx" else 86
+    # GDN helpers share pointers and constants across kernel definitions.
+    # Compile the original device module as a whole to retain their scope.
+    selection = (["--device-only"] if args.group == "gdn" else
+                 [f"--device-entry={name}" for name in group])
     subprocess.run(
         [args.compiler, "--external-math", f"-arch=sm_{sm}"]
-        + [f"--device-entry={name}" for name in group]
+        + selection
         + [f"-I{args.include}", f"-I{args.source.parent}"]
         + (["-DHY4_CUDA=1"] if args.group == "hy4" else [])
         + [str(args.source), "-o", str(ptx)],
@@ -110,6 +117,12 @@ def main() -> None:
     )
     module = ptx.read_text(encoding="utf8")
     originals = []
+    if args.group == "gdn":
+        start = unique(r"^constexpr int S = [0-9]+;", source).start()
+        stop = defs["conv_silu"][0].start()
+        if not start < stop or "__global__" in source[start:stop]:
+            raise ValueError("unexpected GDN helper layout")
+        originals.append(source[start:stop])
     kernels = []
     declarations = []
     for name, (match, end) in sorted(
@@ -123,6 +136,15 @@ def main() -> None:
         # selected names into it and leave all existing launches intact.
         alias = f"using ::gpucc_{args.group}::{name};"
         source = source[: match.start()] + alias + source[end :]
+    if args.group == "gdn":
+        # Only host launchers and the width constant remain in this TU.
+        # Leave the original helper definitions in the NVCC test oracle.
+        for name in ("warp_sum", "norm_sum", "sigmoid"):
+            helper = unique(
+                rf"^__device__ __forceinline__ float {name}\([^()]*\)\s*\{{[^{{}}]*\}}",
+                source,
+            )
+            source = source[:helper.start()] + source[helper.end():]
     prefix = (
         "#pragma once\n#include <cuda_runtime.h>\n#include <cuda_fp16.h>\n"
         "#include <cuda_bf16.h>\n#include <cstdint>\n"
@@ -135,7 +157,7 @@ def main() -> None:
     )
     helpers = []
     for name in sorted(set(re.findall(r"call \(result\), gpucc_math_(\w+),", module))):
-        if name not in {"logf", "log1pf", "tanhf", "expf", "fast_expf"}:
+        if name not in {"logf", "log1pf", "tanhf", "expf", "fast_expf", "rsqrtf"}:
             raise ValueError(f"unexpected math symbol {name}")
         intrinsic = "__expf" if name == "fast_expf" else name
         helpers.append(
