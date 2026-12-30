@@ -177,6 +177,22 @@ function(gpucc_strata_zstd)
       set(entry_source "src/kernels/cuda/native_gr_postops.cu")
     else()
       set(entry_source "src/kernels/cuda/elementwise.cu")
+      include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tests/ptx_extract.cmake")
+      add_custom_target(gpucc_conversion_check)
+      foreach(sm IN ITEMS 86 120)
+        set(driver gpucc_conversion_${sm})
+        gpucc_extract_test(${driver} "${GPUCC_EXECUTABLE}" ${sm} "${engine}/${entry_source}"
+          "-I${engine}/include" --device-entry=to_f16_kernel --device-entry=to_bf16_kernel
+          --device-helper=f16_from_f32 --device-helper=bf16_from_f32)
+        add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${driver}.hpp" APPEND
+          DEPENDS "${engine}/include/strata/kernels/f16_bits.hpp"
+                  "${engine}/include/strata/kernels/bf16_bits.hpp"
+                  "${engine}/include/strata/kernels/elementwise.hpp")
+        target_compile_definitions(${driver} PRIVATE GPUCC_STRATA_CONVERSIONS)
+        target_include_directories(${driver} PRIVATE "${engine}/include")
+        add_custom_target(${driver}_check COMMAND ${driver} ${sm} DEPENDS ${driver} VERBATIM)
+        add_dependencies(gpucc_conversion_check ${driver}_check)
+      endforeach()
     endif()
     get_source_file_property(entry_flags "${entry_source}" TARGET_DIRECTORY strata_kernels COMPILE_OPTIONS)
     gpucc_strata_entries(strata_kernels ${group} "${entry_source}")

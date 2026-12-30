@@ -239,33 +239,44 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
     Cursor c{ts,&m->error,tu.tok_start,ts.total_tokens};
     unsigned scopes[16]={ts.total_tokens}, level=0;
     bool namespaceBody=false;
-    m->externalMath=entries.externalMath;
-    m->strict=entries.strict;
-    m->nvccLiterals=entries.nvccLiterals;
-    m->contract=entries.contract;
+    if (!threadIdx.x) {
+        m->externalMath=entries.externalMath;
+        m->strict=entries.strict;
+        m->nvccLiterals=entries.nvccLiterals;
+        m->contract=entries.contract;
+        m->sm=sm;
+    }
     if (entries.count) {
+        // One lane per selection. Rank helpers first so calls resolve and
+        // diagnostics stay deterministic even when CLI options interleave.
+        __shared__ Error errors[16];
+        unsigned j=threadIdx.x;
+        unsigned helpers=__popc(entries.helperMask);
+        unsigned before=__popc(entries.helperMask & ((1u<<j)-1));
+        bool helper=(entries.helperMask & (1u<<j))!=0;
+        unsigned rank=helper ? before : helpers+j-before;
+        errors[rank].why[0]=0;
+        Cursor selected{ts,&errors[rank],tu.tok_start,ts.total_tokens};
+        if (!m->entryStart[j]) selected.fail("requested device entry not found");
+        else {
+            selected.pos=m->entryStart[j]-1;
+            Function& f=m->functions[rank];
+            selected.signature(f);
+            if (helper) f.forceInline=true;
+        }
+        __syncthreads();
+        if (j) return;
         if (m->nintrinsics>16 || m->nadapters>16) { c.fail("too many inline intrinsics"); return; }
         if (m->duplicateEntry) { c.fail("duplicate device entry definition"); return; }
-        // Keep helpers before kernels for lookup regardless of CLI ordering.
-        for (int helper=1;helper>=0;--helper) {
-            for (unsigned j=0;j<entries.count;++j) {
-                if (int((entries.helperMask>>j)&1u)!=helper) continue;
-                if (!m->entryStart[j]) { c.fail("requested device entry not found"); return; }
-                c.pos=m->entryStart[j]-1;
-                Function& f=m->functions[m->count++];
-                c.signature(f);
-                if (!c.ok()) return;
-                if (helper) f.forceInline=true;
-                else ++m->kernels;
-            }
-        }
+        for (unsigned i=0;i<entries.count;++i)
+            if (errors[i].why[0]) { m->error=errors[i]; return; }
+        m->count=entries.count;
+        m->kernels=entries.count-helpers;
         if (!m->kernels) c.fail("expected at least one named kernel");
-        m->sm=sm;
         return;
     }
     unsigned templateParam=0;
     bool boolTemplate=false;
-    m->sm=sm;
     while (c.ok() && c.kind()!=TK_EOF) {
         if (c.take(TK_SEMI)) { namespaceBody=false; continue; }
         // Device extraction intentionally flattens namespaces. Retain only
@@ -1359,13 +1370,20 @@ struct Emitter : Cursor {
                    word(pos,"uint8_t") || word(pos,"uint16_t") || kind()==TK_EXTERN || kind()==TK_UNSIGNED || word(pos,"__shared__")) declaration(depth);
         else assignment(depth);
     }
+    __device__ void deviceSymbol() {
+        name(fn->name);
+        if (fn->templateParam) { ch('$'); number(fn->templateArg); }
+    }
     __device__ void hostSignature(bool kernel) {
-        write("inline CUresult "); write(kernel ? "invoke_" : "launch_"); name(fn->name);
+        write("inline CUresult "); write(kernel ? (fn->templateParam ? "specialize_" : "invoke_") : "launch_");
+        name(fn->name);
+        if (fn->templateParam) { ch('_'); number(fn->templateArg); }
         write("(CUmodule module");
         if (kernel) write(", Shape grid, Shape block, long long bytes, CUstream stream");
         for (unsigned i=0;i<fn->argc;++i) {
             const Decl& d=fn->args[i];
             write(d.space==Global ? ", CUdeviceptr" : d.type==Double ? ", double" : d.type==Float ? ", float" :
+                  d.type==I64 ? ", long long" : d.type==U64 ? ", unsigned long long" :
                   d.type==Dim ? ", Shape" : d.type==Stream ? ", CUstream" : d.type==UInt ? ", unsigned" : ", int");
             write(" a"); number(i);
         }
@@ -1376,7 +1394,7 @@ struct Emitter : Cursor {
         write("  if (!module || bytes<"); number(fn->dynamic);
         write(") return CUDA_ERROR_INVALID_VALUE;\n"
               "  CUfunction kernel;\n  CUresult status=cuModuleGetFunction(&kernel,module,\"");
-        name(fn->name); write("\");\n  if (status!=CUDA_SUCCESS) return status;\n");
+        deviceSymbol(); write("\");\n  if (status!=CUDA_SUCCESS) return status;\n");
         if (fn->argc) {
             write("  void* args[]={");
             for (unsigned i=0;i<fn->argc;++i) { if (i) ch(','); write("&a"); number(i); }
@@ -1500,8 +1518,7 @@ struct Emitter : Cursor {
         }
         bool kernel=fn->role==Kernel;
         write(kernel ? ".visible .entry " : wide(fn->result) ? ".func (.reg .b64 retval) " : ".func (.reg .b32 retval) ");
-        name(fn->name);
-        if (fn->templateParam) { ch('$'); number(fn->templateArg); }
+        deviceSymbol();
         ch('(');
         for (unsigned i=0;i<fn->argc;++i) {
             if (i) write(", ");

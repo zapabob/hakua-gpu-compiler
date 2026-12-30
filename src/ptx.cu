@@ -82,7 +82,7 @@ bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, i
         locate_entries<<<dim3(128,count),128>>>(ts,tus,module.data,entries);
         CUDA_CHECK(cudaGetLastError());
     }
-    index_functions<<<count,1>>>(ts,tus,module.data,deviceOnly,entries,sm);
+    index_functions<<<count,entries.count ? entries.count : 1>>>(ts,tus,module.data,deviceOnly,entries,sm);
     CUDA_CHECK(cudaGetLastError());
     Buffer<ModuleInfo> summaries(count);
     Buffer<Job> deviceJobs(count*MaxFunctions);

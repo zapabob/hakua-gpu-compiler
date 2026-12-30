@@ -51,6 +51,8 @@ Use one language and one set of flags per invocation. These examples use the Win
 
 The last command selects `reverse_blocks` from the sample. Repeat the option to select up to 16 kernels. Named selection scans each translation unit using 128 blocks of 128 threads. Only selected definitions are compiled.
 
+For a single file, add `--emit-host` and change the output to `selected.launch.hpp`. GPUCC parses up to 16 selected signatures in parallel, including any `--device-helper` definitions. Compile the header as C++17 and link the CUDA Driver API. With a current CUDA context, call `gpucc_generated::load(&module)`, then `gpucc_generated::invoke_reverse_blocks` with the module, grid, block, shared bytes, stream and kernel arguments. The driver JIT compiles the embedded PTX. This path needs no NVCC invocation. With `--device-only --emit-host`, literal template launches generate functions such as `specialize_choose_4`. External maths functions require separate device linking and cannot be embedded this way.
+
 GPU C++ and CUDA batches allow up to 96 files per wave. Reduce `--batch-size` if memory is tight. Earlier waves may have written files when a later wave fails. For C, set `GPUCC_TRACE=1` to see the parse grid and scratch allocation. The parser chooses one, two or four lanes per warp. To benchmark other limits, use `GPUCC_PARSE_LPW=1` to `8` and `GPUCC_PARSE_WPS=2` to `24`. Grid size alone cannot tell you how many threads run at once.
 
 Use `--next` between independent jobs to reuse one CUDA context. Each job has its own flags. Jobs run in order, with GPU parallelism inside each batch. Use `-c` for C and C++. Linking and the host C++ backend are excluded. The first failure stops the sequence.
@@ -131,6 +133,8 @@ echo $?  # 42
 ```
 
 最後の例ではサンプル内の `reverse_blocks` を選択します。オプションを繰り返すと最大 16 本まで選べます。GPU が翻訳単位ごとに 128 ブロック × 128 スレッドで定義を検索し、選択したカーネルだけをコンパイルします。
+
+単一ファイルでは `--emit-host` を追加して出力を `selected.launch.hpp` にすると、NVCC を呼び出さずに起動できます。`--device-helper` を含めて最大 16 関数の引数を並列解析します。生成ヘッダーを C++17 でコンパイルし、CUDA Driver API をリンクします。CUDA コンテキストを設定し、`gpucc_generated::load(&module)` を呼ぶと、ドライバーが埋め込み PTX を JIT コンパイルします。`gpucc_generated::invoke_reverse_blocks` にはモジュール、グリッド、ブロック、共有メモリのバイト数、ストリーム、カーネル引数を順に渡します。`--device-only --emit-host` では、リテラルで指定したテンプレート引数ごとに `specialize_choose_4` などの関数を生成します。外部数学関数を使う場合は別途デバイスリンクが必要です。
 
 GPU 版 C++ と CUDA は一度に最大 96 ファイルを処理します。メモリが足りない場合は `--batch-size` を小さくしてください。途中で失敗した場合、それまでの出力は残ります。C では `GPUCC_TRACE=1` で構文解析のグリッドと作業メモリを確認できます。通常は 1 ワープあたり 1、2、4 レーンを自動選択します。比較計測では `GPUCC_PARSE_LPW` を 1～8、`GPUCC_PARSE_WPS` を 2～24 に設定できます。実際の同時実行数はレジスターや共有メモリの使用量にも左右されます。
 

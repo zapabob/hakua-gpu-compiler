@@ -15,6 +15,7 @@ endif()
 include(CTest)
 if(BUILD_TESTING)
   find_package(CUDAToolkit REQUIRED)
+  include(tests/ptx_extract.cmake)
   add_executable(ptx_driver tests/ptx_driver.cpp)
   target_compile_features(ptx_driver PRIVATE cxx_std_17)
   target_link_libraries(ptx_driver PRIVATE CUDA::cuda_driver)
@@ -44,6 +45,14 @@ if(BUILD_TESTING)
     set_tests_properties(ptx_emit_${sm} PROPERTIES FIXTURES_SETUP ptx_${sm})
     set_tests_properties(ptx_assemble_${sm} ptx_execute_${sm} PROPERTIES FIXTURES_REQUIRED ptx_${sm})
     set_tests_properties(ptx_execute_${sm} PROPERTIES SKIP_RETURN_CODE 77)
+
+    set(extract ptx_extract_${sm})
+    gpucc_extract_test(${extract} gpucc ${sm} "${CMAKE_CURRENT_SOURCE_DIR}/tests/ptx_extract.cu" --device-only)
+    add_test(NAME ${extract}_build COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_BINARY_DIR}"
+             --config $<CONFIG> --target ${extract} -j1)
+    add_test(NAME ${extract}_execute COMMAND ${extract} ${sm})
+    set_tests_properties(${extract}_build PROPERTIES FIXTURES_SETUP ${extract} RUN_SERIAL TRUE)
+    set_tests_properties(${extract}_execute PROPERTIES FIXTURES_REQUIRED ${extract} SKIP_RETURN_CODE 77)
 
     set(host ptx_host_${sm})
     # Localized MSVC /showIncludes can leave Ninja with no header dependencies.

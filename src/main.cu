@@ -336,8 +336,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         opt.defines.push_back("__cplusplus=201703L");
     }
     if (opt.ptx_sm) {
-        if (opt.device_only && opt.emit_host) {
-            fprintf(stderr,"gpucc: --device-only conflicts with --emit-host\n");
+        if (opt.entries.externalMath && opt.emit_host) {
+            fprintf(stderr,"gpucc: --external-math conflicts with --emit-host (requires device linking)\n");
             return false;
         }
         bool batch=!opt.out_dir.empty() && opt.out_file.empty() && !opt.emit_host;
