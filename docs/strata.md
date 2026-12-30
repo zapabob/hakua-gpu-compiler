@@ -284,3 +284,14 @@ to the verified folder in that session. No registry or global PATH changes
 are made. Both variants run on x86-64. GPUIR generates `scalar_bytes`,
 LLVM handles the remaining Rust code, and the Terminal calls this program
 during GGUF inspection. The helper is separate from the engine executable.
+
+## Split expert trace verification
+
+Configure the unified build with `-DGPUCC_STRATA_TRACE=ON`, then run
+`cmake --build build-win/strata-unified --target gpucc_trace_check -j1`.
+This optional target extracts `k_route_count` and `k_route_trace` directly
+from `src/split/src/kernels.cu` and runs the generated invokers on SM 86
+and SM 120. Both devices must be present. The test checks the histogram,
+packed layer and expert IDs, the 64-bit counter and untouched output slots.
+Atomic updates can arrive in any order, so the test compares frequencies.
+The split engine continues to use its existing production kernels.

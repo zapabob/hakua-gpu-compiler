@@ -11,7 +11,46 @@ using namespace gpucc_generated;
 
 static int verify(CUmodule module) {
     int bad=0;
-#ifdef GPUCC_STRATA_CONVERSIONS
+#ifdef GPUCC_STRATA_TRACE
+    using U64=unsigned long long;
+    constexpr unsigned n=65539, experts=67, layer=0xabcd, size=n+64;
+    std::vector<int> top(n);
+    std::vector<unsigned> counts(experts), result(size);
+    for (unsigned i=0;i<n;++i) {
+        top[i]=(i*31)%experts;
+        ++counts[top[i]];
+    }
+    CUdeviceptr input,output,length;
+    DRIVER(cuMemAlloc(&input,n*sizeof(int)));
+    DRIVER(cuMemAlloc(&output,size*sizeof(unsigned)));
+    DRIVER(cuMemAlloc(&length,sizeof(U64)));
+    DRIVER(cuMemcpyHtoD(input,top.data(),n*sizeof(int)));
+    DRIVER(cuMemsetD32(output,0,experts));
+    DRIVER(invoke_k_route_count(module,(n+255)/256,256,0,nullptr,input,n,output));
+    verify(output,counts,"expert histogram");
+    for (U64 start : {0ull, U64(n-17), (1ull<<32)+3}) {
+        DRIVER(cuMemsetD32(output,0xffffffffu,size));
+        DRIVER(cuMemcpyHtoD(length,&start,sizeof(start)));
+        DRIVER(invoke_k_route_trace(module,(n+255)/256,256,0,nullptr,input,n,layer,output,length,n));
+        verify(length,std::vector<U64>{start+n},"trace length");
+        DRIVER(cuMemcpyDtoH(result.data(),output,size*sizeof(unsigned)));
+        // Ticket order varies with scheduling. Check the multiset and both guards.
+        auto remaining=counts;
+        for (unsigned i=0;i<size;++i) {
+            if (i<start || i>=n) {
+                if (result[i]!=0xffffffffu) ++bad;
+            } else {
+                unsigned expert=result[i]&65535u;
+                if ((result[i]>>16)!=layer || expert>=experts || !remaining[expert]) ++bad;
+                else --remaining[expert];
+            }
+        }
+        std::printf("trace start=%llu cumulative errors=%d\n",start,bad);
+    }
+    DRIVER(cuMemFree(length));
+    DRIVER(cuMemFree(output));
+    DRIVER(cuMemFree(input));
+#elif defined(GPUCC_STRATA_CONVERSIONS)
     constexpr uint32_t low[]={0,1,0xfff,0x1000,0x1001,0x2fff,0x3000,0x3001,
                               0x7fff,0x8000,0x8001,0xffff};
     constexpr int n=65536*(sizeof(low)/sizeof(*low))+3, capacity=n+256;

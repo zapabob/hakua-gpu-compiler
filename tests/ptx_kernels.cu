@@ -189,3 +189,31 @@ __global__ void atomic_values(int* data) {
     data[9]=j;
     data[10]=min(d,max(c,e));
 }
+
+__device__ unsigned long long reserve_ticket(unsigned long long* p) {
+    return atomicAdd(p,1ull);
+}
+__device__ __forceinline__ uint64_t forward_ticket(uint64_t* p) {
+    return reserve_ticket(p);
+}
+__global__ void wide_tickets(uint64_t* out, unsigned long long* count) {
+    __shared__ unsigned long long total[1];
+    if (threadIdx.x==0) total[0]=0xffffffffull;
+    __syncthreads();
+    const uint64_t old=forward_ticket(total);
+    const uint64_t ticket=forward_ticket(count);
+    out[ticket-0xffffffffull]=old;
+    __syncthreads();
+    if (threadIdx.x==0) out[64]=total[0];
+}
+__global__ void wide_values(uint64_t* out, long long* s) {
+    out[1]=atomicCAS(out,0x10000003full,0x8000000000000000ull);
+    out[2]=atomicMax(out,1ull);
+    out[3]=atomicMin(out,5ull);
+    out[4]=atomicOr(out,1ull<<48);
+    out[5]=atomicAnd(out,0x1000000000001ull);
+    out[6]=atomicXor(out,1ull);
+    out[7]=atomicExch(out,0ull);
+    s[1]=atomicMin(s,-4294967297ll);
+    s[2]=atomicMax(s,4294967296ll);
+}

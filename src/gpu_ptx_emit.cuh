@@ -93,10 +93,11 @@ struct Cursor {
         if (match("std")) {
             require(TK_COLON,"expected std::size_t");
             require(TK_COLON,"expected std::size_t");
-            if (!match("size_t")) fail("expected std::size_t");
+            if (match("int64_t")) return I64;
+            if (!match("size_t") && !match("uint64_t")) fail("expected 64-bit integer type");
             return U64;
         }
-        if (match("size_t")) return U64;
+        if (match("size_t") || match("uint64_t")) return U64;
         if (match("int32_t")) return Int;
         if (match("__half")) return Half;
         if (match("__nv_bfloat16")) return BFloat;
@@ -104,7 +105,12 @@ struct Cursor {
         if (match("uint8_t")) return U8;
         if (match("uint16_t")) return U16;
         if (match("uint32_t")) return UInt;
-        if (take(TK_UNSIGNED)) { take(TK_INT_KW); return UInt; }
+        if (take(TK_UNSIGNED)) {
+            bool isWide=take(TK_LONG);
+            if (isWide) require(TK_LONG,"expected unsigned long long");
+            take(TK_INT_KW);
+            return isWide?U64:UInt;
+        }
         if (take(TK_INT_KW)) return Int;
         if (take(TK_FLOAT_KW)) return Float;
         if (take(TK_DOUBLE)) return Double;
@@ -133,7 +139,7 @@ struct Cursor {
         else f.role = Launcher;
         if (!take(TK_INLINE)) f.forceInline=match("__forceinline__");
         f.result = type();
-        if (f.result>=I64 && f.result!=U16) fail("unsupported device return width");
+        if (f.result>=U8 && f.result!=U16) fail("unsupported device return width");
         if ((f.role == Helper) == (f.result == Void))
             fail("kernels and host wrappers return void, device helpers return a scalar");
         if (match("__launch_bounds__")) {
@@ -150,8 +156,9 @@ struct Cursor {
                 if (f.argc == MaxArgs) { fail("too many parameters"); return; }
                 Decl d = parameter();
                 if (!ok()) return;
-                if (d.type>=I64 && (f.role!=Kernel || wide(d.type)!=(d.space==Scalar)))
-                    fail("expected kernel long long scalar or narrow pointer");
+                if ((d.type>=U8 && (f.role!=Kernel || d.space==Scalar)) ||
+                    (d.type>=I64 && f.role==Launcher && d.space==Scalar))
+                    fail("unsupported extended parameter type");
                 if (d.type==Dim && (f.role!=Launcher || d.space!=Scalar)) fail("expected host dim3 parameter");
                 if (d.type==Stream && (f.role!=Launcher || d.space!=Scalar)) fail("expected host stream handle");
                 for (unsigned i=0;i<f.argc;++i)
@@ -326,7 +333,7 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
         c.signature(f);
         if (!c.ok()) return;
         for (unsigned j=0;j<f.argc;++j)
-            if (!deviceOnly && f.args[j].type>=I64) c.fail("extended parameters require --device-only");
+            if (!deviceOnly && f.args[j].type>=U8) c.fail("extended parameters require --device-only");
         for (unsigned i=0;i<m->count;++i)
             if (c.same(f.name,m->functions[i].name)) c.fail("duplicate function definition");
         if (!templateParam) {
@@ -386,7 +393,9 @@ static __global__ void prepare_functions(TokenStreamSoA ts,Module* modules,Job* 
         if (ts.d_kind[i]==TK_EXTERN && c.word(i+1,"__shared__")) {
             unsigned j=i+2;
             if (j<f.end && ts.d_kind[j]==TK_CONST) ++j;
-            if (j<f.end && ts.d_kind[j]==TK_DOUBLE) { dynamic=8; break; }
+            if (j<f.end && ts.d_kind[j]==TK_UNSIGNED) ++j;
+            if (j<f.end && (ts.d_kind[j]==TK_DOUBLE || ts.d_kind[j]==TK_LONG ||
+                c.word(j,"size_t") || c.word(j,"std") || c.word(j,"int64_t") || c.word(j,"uint64_t"))) { dynamic=8; break; }
             dynamic=4;
         }
     }
@@ -521,7 +530,14 @@ struct Emitter : Cursor {
             write("mov.b32 "); reg(r); write(", "); number(u); finish();
             return {Float,r};
         }
-        if (bits>UINT32_MAX || (ts.d_flags[token]&TF_LLONG)) fail("integer outside 32-bit subset");
+        unsigned flags=ts.d_flags[token];
+        if (bits>UINT32_MAX || (flags&TF_LLONG) ||
+            (bits>INT32_MAX && !(flags&(TF_UNSIGNED|TF_HEX)) && ts.d_src[ts.d_off[token]]!='0')) {
+            write("mov.b64 "); reg(r,'d'); write(", 0x");
+            for (int shift=60;shift>=0;shift-=4) ch("0123456789abcdef"[(bits>>shift)&15]);
+            finish();
+            return {(flags&TF_UNSIGNED) || bits>INT64_MAX ? U64 : I64,r};
+        }
         write("mov.b32 "); reg(r); write(", "); number(unsigned(bits)); finish();
         return {(ts.d_flags[token]&TF_UNSIGNED) || bits>INT32_MAX ? UInt : Int,r};
     }
@@ -561,8 +577,27 @@ struct Emitter : Cursor {
         if (word(id,"atomicCAS")) return "cas";
         return nullptr;
     }
+    // Only inspect the call graph for local arguments. Descending indices
+    // visit each reachable helper once because calls require earlier definitions.
+    __device__ bool reachesAtomic(const Function* entry) {
+        static_assert(MaxFunctions<=64);
+        uint64_t pending=1ull<<(entry-module->functions);
+        while (pending) {
+            unsigned k=63-__clzll(pending);
+            pending^=1ull<<k;
+            const Function& f=module->functions[k];
+            for (unsigned i=f.begin;i+1<f.end;++i) {
+                if (ts.d_kind[i]!=TK_IDENT || ts.d_kind[i+1]!=TK_LPAREN) continue;
+                if (atomicOp(i)) return true;
+                for (unsigned j=0;j<k;++j)
+                    if (module->functions[j].role==Helper && same(i,module->functions[j].name))
+                        pending|=1ull<<j;
+            }
+        }
+        return false;
+    }
     __device__ Value atomicCall(unsigned id,const char* op,unsigned depth) {
-        if (fn->role!=Kernel) { fail("atomics require a kernel address space"); return {}; }
+        if (fn->role==Launcher) { fail("atomics require device code"); return {}; }
         bool subscript=take(TK_AMP);
         unsigned nameId=identifier();
         if (!ok()) return {};
@@ -574,7 +609,7 @@ struct Emitter : Cursor {
         }
         bool add=word(id,"atomicAdd"), sub=word(id,"atomicSub"), cas=word(id,"atomicCAS");
         bool ordered=word(id,"atomicMin") || word(id,"atomicMax");
-        if (t!=Int && t!=UInt && !(add && floating(t)) && !(t==Float && word(id,"atomicExch"))) {
+        if (t!=Int && t!=UInt && !(t==U64 && !sub) && !(t==I64 && ordered) && !(add && floating(t)) && !(t==Float && word(id,"atomicExch"))) {
             fail("unsupported atomic operand type"); return {};
         }
         if (add && t==Float && module->strict && v->decl.space==Global) {
@@ -599,9 +634,9 @@ struct Emitter : Cursor {
         // Keep the old value even for a standalone call. Expressions such
         // as scatter indices depend on the pre-update value.
         unsigned r=fresh();
-        write(v->decl.space==Shared?"atom.shared.":"atom.global.");
+        write(v->decl.space==Shared?"atom.shared.":fn->role==Helper?"atom.":"atom.global.");
         write(sub?"add":op);
-        write(ordered ? suffix(t) : add || sub ? (floating(t)?suffix(t):".u32") : ".b32");
+        write(ordered ? suffix(t) : add || sub ? (floating(t) || wide(t)?suffix(t):".u32") : wide(t)?".b64":".b32");
         ch(' '); reg(r,bank(t)); write(", ["); reg(ptr,'d'); ch(']'); comma(a.reg,t);
         if (cas) comma(b.reg,t);
         finish();
@@ -809,6 +844,9 @@ struct Emitter : Cursor {
                     (v->decl.readonly && !param.readonly)) {
                     fail("incompatible device pointer argument"); return {};
                 }
+                if (v->decl.space==Local && reachesAtomic(f)) {
+                    fail("local pointer passed to atomic helper"); return {};
+                }
                 // Helper pointers use generic addressing, including when
                 // forwarded through another helper. Kernel params are global.
                 args[i]=v->reg;
@@ -863,8 +901,8 @@ struct Emitter : Cursor {
     __device__ Value primary(unsigned depth) {
         if (take(TK_LPAREN)) {
             if (fn->role!=Launcher && (kind()==TK_LONG || kind()==TK_INT_KW ||
-                                       kind()==TK_UNSIGNED || kind()==TK_FLOAT_KW || kind()==TK_DOUBLE || word(pos,"size_t") ||
-                                       word(pos,"int64_t") || word(pos,"int32_t") || word(pos,"uint32_t") || word(pos,"uint16_t"))) {
+                                       kind()==TK_UNSIGNED || kind()==TK_FLOAT_KW || kind()==TK_DOUBLE || word(pos,"std") || word(pos,"size_t") ||
+                                       word(pos,"int64_t") || word(pos,"uint64_t") || word(pos,"int32_t") || word(pos,"uint32_t") || word(pos,"uint16_t"))) {
                 Type target=type();
                 require(TK_RPAREN,"expected end of cast");
                 return convert(expression(9,depth+1),target);
@@ -876,7 +914,7 @@ struct Emitter : Cursor {
         if (fn->role==Launcher && take(TK_SIZEOF)) {
             require(TK_LPAREN,"expected sizeof(type)");
             Type t=type();
-            if (t==Void || t>=I64) fail("unsupported sizeof operand");
+            if (t==Void || t>=U8) fail("unsupported sizeof operand");
             require(TK_RPAREN,"expected ')' after type");
             unsigned r=fresh();
             hostLet(r); number(width(t)); return hostEnd(r);
@@ -971,7 +1009,7 @@ struct Emitter : Cursor {
         write(fn->role==Helper && v->decl.space==Global ? (wide(v->decl.type)?"ld.b64 ":"ld.b32 ") :
               v->decl.space==Local ? (wide(v->decl.type)?"ld.local.b64 ":"ld.local.b32 ") :
               v->decl.type==U8?"ld.global.u8 ":v->decl.type>=U16?"ld.global.u16 ":
-              v->decl.type==Double ? (v->decl.space==Global ? "ld.global.b64 " : "ld.shared.b64 ") :
+              wide(v->decl.type) ? (v->decl.space==Global ? "ld.global.b64 " : "ld.shared.b64 ") :
                   v->decl.space==Global ? "ld.global.b32 " : "ld.shared.b32 ");
         reg(r,bank(v->decl.type)); write(", ["); reg(ptr,'d'); write("];\n");
         return {v->decl.type==U8 || v->decl.type==U16?Int:v->decl.type,r};
@@ -1127,7 +1165,7 @@ struct Emitter : Cursor {
         bool readonly=take(TK_CONST);
         Type t=type();
         bool pointer=take(TK_STAR);
-        if (t==Void || (shared && (pointer || t>=I64)) || (t>=U8 && t!=U16 && !pointer))
+        if (t==Void || (shared && (pointer || t>=U8)) || (t>=U8 && t!=U16 && !pointer))
             fail("unsupported variable type");
         unsigned id=identifier();
         if (!ok()) return;
@@ -1183,7 +1221,7 @@ struct Emitter : Cursor {
             if (!n || n>(49152-sharedBytes)/size) { fail("invalid static shared memory size"); return; }
             sharedBytes+=unsigned(n*size);
             require(TK_RBRACK,"expected ']'");
-            write(t==Double?".shared .align 8 .b64 tile":".shared .align 4 .b32 tile"); number(r); ch('['); number(unsigned(n)); write("];\n");
+            write(wide(t)?".shared .align 8 .b64 tile":".shared .align 4 .b32 tile"); number(r); ch('['); number(unsigned(n)); write("];\n");
             write("mov.u64 "); reg(r,'d'); write(", tile"); number(r); finish();
         } else {
             require(TK_ASSIGN,"scalar declaration requires initialization");
@@ -1278,7 +1316,7 @@ struct Emitter : Cursor {
             write(fn->role==Helper && v->decl.space==Global ? (wide(v->decl.type)?"st.b64 [":"st.b32 [") :
                   v->decl.space==Local ? (wide(v->decl.type)?"st.local.b64 [":"st.local.b32 [") :
                   v->decl.type==U8?"st.global.u8 [":v->decl.type>=U16?"st.global.u16 [":
-                  v->decl.type==Double ? (v->decl.space==Global ? "st.global.b64 [" : "st.shared.b64 [") :
+                  wide(v->decl.type) ? (v->decl.space==Global ? "st.global.b64 [" : "st.shared.b64 [") :
                   v->decl.space==Global ? "st.global.b32 [" : "st.shared.b32 [");
             reg(ptr,'d'); ch(']');
         }
@@ -1306,7 +1344,7 @@ struct Emitter : Cursor {
         unsigned saved=nvars;
         require(TK_LPAREN,"expected '(' after for");
         if (kind()!=TK_LONG && kind()!=TK_INT_KW && kind()!=TK_UNSIGNED &&
-            !word(pos,"int64_t") && !word(pos,"int32_t") && !word(pos,"uint32_t") && !word(pos,"size_t")) {
+            !word(pos,"int64_t") && !word(pos,"uint64_t") && !word(pos,"std") && !word(pos,"int32_t") && !word(pos,"uint32_t") && !word(pos,"size_t")) {
             fail("for requires an initialized integer iterator");
             return;
         }
@@ -1446,7 +1484,7 @@ struct Emitter : Cursor {
             if (inlineDepth) jump(returnLabel);
             else write("ret;\n");
         } else if (kind()==TK_CONST || kind()==TK_INT_KW || kind()==TK_FLOAT_KW || kind()==TK_DOUBLE ||
-                   kind()==TK_LONG || word(pos,"int32_t") || word(pos,"std") || word(pos,"size_t") || word(pos,"int64_t") || word(pos,"uint32_t") ||
+                   kind()==TK_LONG || word(pos,"int32_t") || word(pos,"std") || word(pos,"size_t") || word(pos,"int64_t") || word(pos,"uint64_t") || word(pos,"uint32_t") ||
                    word(pos,"uint8_t") || word(pos,"uint16_t") || kind()==TK_EXTERN || kind()==TK_UNSIGNED || word(pos,"__shared__")) declaration(depth);
         else assignment(depth);
     }

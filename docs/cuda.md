@@ -44,7 +44,7 @@ transfer. The host restores declaration order and writes one module per input. `
   halves of a 64-bit value use identical lane controls and masks.
   Use 32-bit integral masks and an optional literal shuffle width
   of 1, 2, 4, 8, 16 or 32. All lanes named by the mask must participate.
-- Values use 32-bit `int`, `unsigned` and `float`, or 64-bit `double`. An `f` suffix selects binary32. Unsuffixed floating literals select binary64. Kernel pointers support one-dimensional subscripts. Static `__shared__` arrays use constant lengths and top-level `__syncthreads()` barriers.
+- Values use 32-bit `int`, `unsigned` and `float`, or 64-bit `double`, `long long` and `unsigned long long`. An `f` suffix selects binary32. Unsuffixed floating literals select binary64. Kernel pointers support one-dimensional subscripts. Static `__shared__` arrays use constant lengths and top-level `__syncthreads()` barriers.
 - Per-thread local arrays of 32-bit or 64-bit numeric elements accept a literal
   length up to 4096 bytes per array. Brace initialisers zero any remaining
   elements. An uninitialised array must be written before it is read.
@@ -73,12 +73,15 @@ names. This mode does not validate host logic, implement C++ name lookup or
 resolve general template overloads. Missing vendor
 headers cannot supply declarations or macros through this mode.
 
-Supported kernel parameters additionally include signed `long long` scalars
+Supported kernel parameters additionally include signed and unsigned `long long` scalars
 and `uint8_t*` or `uint16_t*` global pointers. Narrow loads promote to `int`.
 A local pointer may alias a compatible global pointer plus an element offset.
 Kernels can use literal `constexpr int` namespace constants, signed 64-bit
 index arithmetic, unsigned 64-bit `std::size_t`, integer shifts, bitwise AND and OR, scalar casts and `+=`,
-and `__half2float(__ushort_as_half(bits))`. Shared arrays and device helpers also support `double`, but exclude 64-bit integers.
+and `__half2float(__ushort_as_half(bits))`. Shared arrays and device helpers accept 64-bit
+integers and `double`. The device parser recognises `int64_t`, `uint64_t`,
+their `std::` spellings and `ll` or `ull` literals. Generated kernel invokers
+accept 64-bit scalars. Parsed host launcher expressions retain their 32-bit limits.
 
 For a `template<int N> __global__ void k(...)` definition the GPU indexes
 literal launches such as `k<256><<<...>>>(...)` later in the same file.
@@ -160,15 +163,20 @@ for context setup and result checks.
 
 ## Atomic updates
 
-Kernel bodies can apply `atomicAdd`, `atomicSub`, `atomicMin`, `atomicMax`,
+Kernels and device helpers can apply `atomicAdd`, `atomicSub`, `atomicMin`, `atomicMax`,
 `atomicAnd`, `atomicOr`, `atomicXor`, `atomicExch` and `atomicCAS` to writable
 global or shared arrays of 32-bit signed or unsigned integers. The result
 is the value before the update. Pass a pointer, `ptr + index` or
 `&array[index]`. The compiler also accepts `atomicAdd` on float and double
 and `atomicExch` on float. In strict mode, global float addition is
 rejected because that operation can flush subnormal values to zero.
-Atomic operations on local arrays, in device helpers and on 64-bit
-integers are outside this subset. Integer `min` and `max` require two
+Strict mode applies the same restriction to generic float pointers in helpers.
+Unsigned 64-bit integers support all the integer operations above except
+`atomicSub`. Signed 64-bit integers support `atomicMin` and `atomicMax`.
+A helper can receive either global or shared pointers. Local arrays cannot
+be atomic targets. As a precaution the compiler rejects any local array passed
+to a helper that can reach an atomic call, even through another helper.
+Integer `min` and `max` require two
 arguments of the same 32-bit type.
 
 ## Floating-point verification

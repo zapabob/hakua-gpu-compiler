@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cuda.h>
 #ifdef GPUCC_HEADER
 #include GPUCC_HEADER
@@ -179,6 +180,22 @@ int main(int argc, char** argv) {
     void* values[]={&out};
     run(module,"atomic_values",1,1,1,1,values);
     verify(out,std::vector<int>{12,42,7,-8,-8,-12,15,13,5,13,-8},"atomic return values");
+    using U64=unsigned long long;
+    const U64 base=0xffffffffull;
+    DRIVER(cuMemcpyHtoD(x,&base,sizeof(base)));
+    void* wideArgs[]={&out,&x};
+    run(module,"wide_tickets",1,1,64,1,wideArgs);
+    std::vector<U64> tickets64(65);
+    DRIVER(cuMemcpyDtoH(tickets64.data(),out,65*sizeof(U64)));
+    std::sort(tickets64.begin(),tickets64.begin()+64);
+    for (unsigned i=0;i<=64;++i) if (tickets64[i]!=base+i) std::exit(1);
+    verify(x,std::vector<U64>{base+64},"64-bit global tickets");
+    DRIVER(cuMemsetD32(y,0,2));
+    void* wideValues[]={&x,&y};
+    run(module,"wide_values",1,1,1,1,wideValues);
+    verify(x,std::vector<U64>{0,base+64,1ull<<63,1ull<<63,5,(1ull<<48)+5,
+                             (1ull<<48)+1,1ull<<48},"64-bit atomics");
+    verify(y,std::vector<long long>{4294967296ll,0,-4294967297ll},"signed extrema");
     DRIVER(cuMemFree(out));
     DRIVER(cuMemFree(y));
     DRIVER(cuMemFree(x));

@@ -312,3 +312,8 @@ file(WRITE "${input}" "__global__ void k(double* x){atomicOr(x,1);}")
 reject("${input}" "unsupported atomic operand")
 file(WRITE "${input}" "__global__ void k(int* x){atomicCAS(x,1);}")
 reject("${input}" "expected atomic replacement")
+
+file(WRITE "${input}" "__global__ void k(uint64_t* x){atomicSub(x,1ull);}")
+reject("${input}" "unsupported atomic operand")
+file(WRITE "${input}" "__device__ int a(int* p){return atomicAdd(p,1);} __device__ int b(int* p){return a(p);} __global__ void k(){int x[2];int i=b(x);}")
+reject("${input}" "local pointer passed to atomic helper")
