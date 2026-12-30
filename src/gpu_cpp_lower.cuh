@@ -65,6 +65,34 @@ struct Parser {
     bool heap, pairs, objectHeap;
     unsigned baseReady;
     Function funcs[Functions];
+    // The lexer already hashes identifiers in parallel. Candidate bits
+    // preserve source order. Always check exact names and signatures too.
+    static constexpr unsigned NameBuckets=64, NameWords=(Functions+31)/32;
+    unsigned byName[NameBuckets][NameWords];
+    __device__ unsigned nameBucket(unsigned id) const {
+        return id && id<=ts.total_tokens && ts.d_kind[id-1]==TK_IDENT
+            ? unsigned(ts.d_val[id-1]) & (NameBuckets-1) : 0;
+    }
+    __device__ void finishFunction() {
+        byName[nameBucket(funcs[nfunc].name)][nfunc/32] |= 1u<<(nfunc%32);
+        ++nfunc;
+    }
+    __device__ void discardFunctions(unsigned keep) {
+        while (nfunc>keep) {
+            --nfunc;
+            byName[nameBucket(funcs[nfunc].name)][nfunc/32] &= ~(1u<<(nfunc%32));
+        }
+    }
+    __device__ unsigned candidate(unsigned id,unsigned start=0) const {
+        if (start>=nfunc) return nfunc;
+        const unsigned* bits=byName[nameBucket(id)];
+        unsigned w=start/32, mask=bits[w] & (~0u<<(start%32));
+        while (!mask) {
+            if (++w*32>=nfunc) return nfunc;
+            mask=bits[w];
+        }
+        return w*32+__ffs(mask)-1;
+    }
     Var locals[Locals], globals[Locals];
     unsigned nglobal, scopes[Locals];
     Aggregate records[Records];
@@ -111,7 +139,8 @@ struct Parser {
         return true;
     }
     __device__ bool same(unsigned a,unsigned b) const {
-        if (!a || !b || ((a|b)&Nested)) return a==b;
+        if (a==b) return true;
+        if (!a || !b || ((a|b)&Nested)) return false;
         if (ts.d_len[a-1]!=ts.d_len[b-1]) return false;
         for (unsigned i=0;i<ts.d_len[a-1];++i)
             if (ts.d_src[ts.d_off[a-1]+i]!=ts.d_src[ts.d_off[b-1]+i]) return false;
@@ -397,7 +426,7 @@ struct Parser {
         // A viable candidate must dominate every other candidate per argument.
         // Recheck the provisional winner so an earlier tie cannot be lost.
         for (unsigned pass=0;pass<2;++pass) {
-            for (unsigned i=0;i<nfunc && ok();++i) {
+            for (unsigned i=candidate(id);i<nfunc && ok();i=candidate(id,i+1)) {
                 const Function& f=funcs[i];
                 if (f.dtor || f.ctor!=bool(close) || !same(scope,f.ns) || !same(id,f.name) || f.owner!=nodes[object].type ||
                     f.count!=argc || (spec && f.specialization!=spec) ||
@@ -623,14 +652,14 @@ struct Parser {
             spec=typeArguments();
         }
         if (take(TK_LPAREN)) {
-            if (word(scope,"std")) for (unsigned i=0;i<nfunc;++i)
+            if (word(scope,"std")) for (unsigned i=candidate(id);i<nfunc;i=candidate(id,i+1))
                 if (!funcs[i].owner && same(scope,funcs[i].ns) && same(id,funcs[i].name))
                     return call(scope,id,0,spec,depth);
             if (word(scope,"std") || (!qualified && (word(id,"malloc") || word(id,"free") ||
                 word(id,"calloc") || word(id,"realloc")))) return builtin(id,depth);
             if (!qualified && owner) {
                 unsigned p=declaring(owner,id,true);
-                for (unsigned i=0;i<nfunc;++i) if (funcs[i].owner==p && same(id,funcs[i].name)) {
+                for (unsigned i=candidate(id);i<nfunc;i=candidate(id,i+1)) if (funcs[i].owner==p && same(id,funcs[i].name)) {
                     unsigned self=node(Self,owner,0);
                     nodes[self].readonly=funcs[nfunc].readonly;
                     nodes[self].lvalue=true;
@@ -639,7 +668,7 @@ struct Parser {
             }
             return call(scope,id,0,spec,depth);
         }
-        for (unsigned i=0;i<nfunc;++i)
+        for (unsigned i=candidate(id);i<nfunc;i=candidate(id,i+1))
             if (!funcs[i].owner && same(funcs[i].ns,scope) && same(funcs[i].name,id))
                 return node(FunctionName,Designator,id,scope);
         if (owner && !qualified) return member(owner,id,0);
@@ -1418,7 +1447,7 @@ struct Parser {
             if (f.params[0].rvalue) r.moveCtor=nfunc+1;
             else if (f.params[0].readonly) r.copyCtor=nfunc+1;
         }
-        for (unsigned i=0;i<nfunc;++i) {
+        for (unsigned i=candidate(id);i<nfunc;i=candidate(id,i+1)) {
             const Function& g=funcs[i];
             if (g.ctor!=ctor || g.dtor!=dtor || !same(g.name,id)) continue;
             if (g.cLink && f.cLink) fail("duplicate C linkage name");
@@ -1433,7 +1462,7 @@ struct Parser {
         if ((ctor || dtor) && f.readonly) fail("invalid const special member");
         if (dtor && f.count) fail("destructor takes no arguments");
         if (f.dynamic) { dispatchSignature(nfunc); text(";\n"); }
-        if (f.pure) { ++nfunc; nlocal=0; nconstant=saved; return; }
+        if (f.pure) { finishFunction(); nlocal=0; nconstant=saved; return; }
         if (ns && word(ns,"std") && specialization) text("static ");
         unsigned signatureStart=result.size;
         typeText(type); specialSignature(f);
@@ -1478,7 +1507,7 @@ struct Parser {
             f.body=0;
             nnodes=savedNodes;
         }
-        ++nfunc; nlocal=0; nconstant=saved;
+        finishFunction(); nlocal=0; nconstant=saved;
     }
     __device__ void aggregate(bool isClass) {
         if (nrecord==Records) { fail("too many aggregate types"); return; }

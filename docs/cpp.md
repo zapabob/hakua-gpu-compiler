@@ -49,6 +49,12 @@ assemble the lowered C buffers in device memory.
 The GPU re-lexes that buffer and runs the existing structural index, IR and
 native object backend. No host C++ compiler is invoked to translate the input.
 
+For ordered lookup the GPU parser keeps a bitmap of function declarations
+per name bucket. It uses the identifier hashes computed during lexing to
+skip unrelated declarations. Candidates are visited in declaration order
+and compared by spelling, scope and signature. A discarded template
+specialisation also releases its entry in the bitmap.
+
 ```powershell
 .\build-win\gpucc.exe -c tests\cpp_subset.cpp -o build-win\subset.obj
 dumpbin /symbols build-win\subset.obj

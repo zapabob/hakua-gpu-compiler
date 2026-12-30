@@ -10,7 +10,10 @@ compiler registration or global environment.
 ## Build the decoder and check the real reader
 
 Use VS 2022 x64 Developer PowerShell with CMake 3.31, Ninja and CUDA 13.5
-on PATH. Start in the gpucc repository and build the current source first.
+on PATH. Start in the repository or the extracted Windows v0.2.1 ZIP.
+For a ZIP, skip both compiler build commands and set
+`$compiler = (Resolve-Path bin/gpucc.exe).Path.Replace('\','/')` instead.
+Keep the matching bin, include, scripts and tests directories together.
 Set `$engine` to the engine directory of your local Strata checkout.
 Use a fresh build directory for each source checkout and configuration.
 

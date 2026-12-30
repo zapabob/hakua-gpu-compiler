@@ -172,7 +172,7 @@
                 definition(false);
                 if (integerOnly && ok()) {
                     result.size=before;
-                    nfunc=count;
+                    discardFunctions(count);
                     funcs[count]=Function{};
                 }
                 integerOnly=false;

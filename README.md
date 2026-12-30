@@ -2,7 +2,7 @@
 
 # Hakua GPU Compiler
 
-**[Download v0.2.0 · Windows x64](https://github.com/zapabob/hakua-gpu-compiler/releases/tag/v0.2.0)**　·　[English](#english)　·　[日本語](#日本語)　·　[Quick start · 実行例](#quick-start)　·　[Strata](docs/strata.md)
+**[Download v0.2.1 · Windows x64](https://github.com/zapabob/hakua-gpu-compiler/releases/tag/v0.2.1)**　·　[English](#english)　·　[日本語](#日本語)　·　[Quick start · 実行例](#quick-start)　·　[Strata](docs/strata.md)
 
 ## English
 
@@ -14,7 +14,11 @@
 | [C++ subset](docs/cpp.md) | Native objects via the GPU C pipeline | x86-64 |
 | [CUDA subset](docs/cuda.md) | PTX or a C++17 header containing PTX and launch functions | SM 86 and SM 120 |
 
-### What changed in v0.2.0
+### What changed in v0.2.1
+
+GPUCC now parses predefined macros with 128 CUDA threads and reuses scan buffers between jobs. The C++ parser uses identifier hashes to narrow overload searches. On an RTX 3080, the median warm compile of `cpp_ranges.cpp` fell from 616 ms to 507 ms with identical object bytes. The Windows ZIP also includes the [Strata CMake integration](docs/strata.md).
+
+### Compiler features
 
 - **Select kernels from mixed CUDA files.** Name up to 16 kernels and device helpers. GPUCC parses their signatures in parallel. The generated header lets a C++ application launch them through the CUDA Driver API without invoking NVCC for that step.
 - **Reuse a CUDA context.** Batch files with common options using `--outdir`. Separate jobs with different options using `--next`. Jobs run in order and stop at the first failure.
@@ -35,7 +39,11 @@ The native C++ path supports selected templates, inheritance, virtual dispatch a
 | [C++の対応範囲](docs/cpp.md) | GPU上のCコンパイル処理を経て生成したオブジェクト | x86-64 |
 | [CUDAの対応範囲](docs/cuda.md) | PTX、またはPTXと起動関数を埋め込んだC++17ヘッダー | SM 86、SM 120 |
 
-### v0.2.0の主な変更
+### v0.2.1の主な変更
+
+定義済みマクロを128本のCUDAスレッドで並列解析し、ジョブ間で作業メモリを再利用します。C++では識別子のハッシュでオーバーロード候補を絞り込みます。RTX 3080でCUDA初期化後に測った `cpp_ranges.cpp` のコンパイル時間の中央値は616 msから507 msに短縮し、オブジェクトはバイト単位で一致しました。Windows版ZIPに[Strata用のCMake連携](docs/strata.md)も同梱しました。
+
+### 主な機能
 
 - **CUDAファイルから必要な関数を抽出。** カーネルとデバイス補助関数を合わせて最大16件まで指定でき、引数を並列解析します。生成ヘッダーを使えば、NVCCを呼び出さずにC++からCUDA Driver API経由で起動できます。
 - **CUDAコンテキストを再利用。** 同じオプションのファイルは `--outdir` で一括処理し、条件が異なるジョブは `--next` で連結できます。ジョブは順に実行し、最初の失敗で停止します。
@@ -92,13 +100,13 @@ echo $?  # 42
 
 | Windows x64 · RTX 3080 + RTX 5060 Ti | Result · 結果 |
 | --- | --- |
-| Selected CTest suite · 対象の回帰試験 | 27/27 passed · 全件合格 |
+| Windows CTest suite · Windows回帰試験 | 31/31 passed · 全件合格 |
 | Strata FP16 and BF16 conversions · 変換結果と領域外書き込み検査 | 0 mismatches in 786,691 values per format per GPU · 各形式・各GPUで不一致0件 |
 | Strata 0.20.0 mixed build · 混合ビルド | Linked and detected both GPUs · リンクと両GPUの認識に成功 |
 
 The Strata build began before the final signature change. Model inference and full IEEE 754 conformance remain unverified. Strata本体のビルド開始後に引数解析を更新しました。実モデルでの推論とIEEE 754への完全準拠は未検証です。
 
-[CUDA test log · CUDA試験記録](_docs/2026-12-30_Parallel_PTX_Signatures_Codex.md) · [Strata build log · ビルド記録](_docs/2026-12-30_Strata_Dual_Link_Codex.md)
+[Preprocessing · 前処理](_docs/2026-12-30_Parallel_Macro_Parsing_Codex.md) · [C++ lookup · 関数検索](_docs/2026-12-30_GPU_CPP_Function_Lookup_Codex.md) · [CUDA test log · CUDA試験記録](_docs/2026-12-30_Parallel_PTX_Signatures_Codex.md) · [Strata build log · ビルド記録](_docs/2026-12-30_Strata_Dual_Link_Codex.md)
 
 ## Further reading · 関連資料
 

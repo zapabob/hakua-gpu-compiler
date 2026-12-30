@@ -205,6 +205,6 @@
             text("}\n");
             completeDestructor(f);
             if (ok() && f.escaping) errorParameter(at,true);
-            ++nfunc;
+            finishFunction();
         }
     }

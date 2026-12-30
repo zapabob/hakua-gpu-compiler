@@ -58,6 +58,19 @@ function(reject source reason)
     message(FATAL_ERROR "Invalid rejection for ${source} (${log})")
   endif()
 endfunction()
+# fn0, fn37 and fn46 share the low six bits of their lexer hashes.
+# Force the second overload and a colliding name into later bitmap words.
+set(collisions "namespace table { int fn0(int x){return x+1;} int fn37(int x){return x+2;}\n")
+foreach(i RANGE 1 64)
+  string(APPEND collisions "int filler${i}(int x){return x+${i};}\n")
+endforeach()
+string(APPEND collisions "int fn0(double x){return 30;} int fn46(int x){return x+3;} }\n")
+file(WRITE candidates.cpp "${collisions} int main(){return table::fn0(1)+table::fn37(2)+table::fn46(3)+table::fn0(1.0);}")
+run(0 "${compiler}" -c candidates.cpp -o candidates.obj)
+run(0 link /nologo /subsystem:console /defaultlib:libcmt candidates.obj)
+run(42 ./candidates.exe)
+reject("${collisions} namespace table {int fn0(int x){return x;}}" "duplicate overload")
+
 # More expression nodes in total than one parser arena can hold.
 set(independent "")
 set(driver "int main(){\n")
