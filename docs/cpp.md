@@ -37,6 +37,14 @@ RTTI, ranges, smart pointers and a vector of owning objects. The
 Use `.cpp`, `.cc` or `.cxx` sources with Arch D. Pass `-c --outdir <dir>`
 to compile multiple sources in parallel. Each wave accepts up to 96 inputs.
 After preprocessing and lexing, GPU warps index candidate template IDs.
+For a free function template with one type parameter, the GPU can parse
+independent bodies for `int`, `unsigned`, `float` and `double` concurrently.
+The ordered parser still checks signatures and overloads. It reuses a body
+only when the source position, parameter and specialisation match and the
+body needs no shared state. Calls such as `twice<T>(x)` resolve the enclosing
+type parameter in declaration order. When a wave cannot fit all speculative
+workers in the 256-parser budget, it skips speculative template parsing.
+`GPUCC_TRACE=1` reports both the worker count and the number of bodies reused.
 For each translation unit with at least 64 tokens, the index also marks
 outer closing braces. Up to 256 GPU blocks per wave parse independent free
 functions across files. Each file reserves one parser before splitting

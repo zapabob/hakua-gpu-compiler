@@ -103,3 +103,19 @@ run(0 "${compiler}" gap_macros.cu -o gap_macros.ptx --next gap_large.cu -o gap_l
       --next gap_plain.cu -o gap_plain.ptx)
 run(0 "${CMAKE_COMMAND}" -E compare_files gap_large.ptx gap_plain.ptx)
 run(0 "${CMAKE_COMMAND}" -E compare_files gap_macros.ptx gap_plain.ptx)
+
+# Five copies of the range fixture exceed the speculative parser budget.
+# The ordered path must give each TU the same object as the single-file run.
+file(MAKE_DIRECTORY range_batch)
+set(range_files "")
+foreach(i RANGE 1 5)
+  configure_file("${src}/cpp_ranges.cpp" "range_batch/range${i}.cpp" COPYONLY)
+  list(APPEND range_files "range_batch/range${i}.cpp")
+endforeach()
+run(0 "${CMAKE_COMMAND}" -E env GPUCC_TRACE=1 "${compiler}" -c "-I${src}" ${range_files} --outdir range_batch)
+if(NOT log MATCHES "template workers=0 reused=0")
+  message(FATAL_ERROR "expected ordered template fallback for large wave: ${log}")
+endif()
+foreach(i RANGE 1 5)
+  run(0 "${CMAKE_COMMAND}" -E compare_files seq2.obj "range_batch/range${i}.obj")
+endforeach()

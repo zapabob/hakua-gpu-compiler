@@ -9,17 +9,21 @@ bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfil
     Result* results=nullptr;
     unsigned* masks=nullptr;
     FunctionRanges* split=nullptr;
+    TemplateBatch* batch=nullptr;
     unsigned* flags=nullptr;
     Worker* deviceJobs=nullptr;
     CUDA_CHECK(cudaMalloc(&split,sizeof(FunctionRanges)*count));
-    CUDA_CHECK(cudaMalloc(&flags,sizeof(unsigned)*count));
+    // Return the template count with the TU split counts in one transfer.
+    CUDA_CHECK(cudaMalloc(&flags,sizeof(unsigned)*(count+1)+sizeof(TemplateBatch)));
+    batch=reinterpret_cast<TemplateBatch*>(flags+count+1);
+    CUDA_CHECK(cudaMemset(flags+count,0,sizeof(unsigned)));
     CUDA_CHECK(cudaMalloc(&masks,sizeof(unsigned)*((ts.total_tokens+31)/32)*3));
-    index_template_ids<<<(ts.total_tokens+255)/256,256>>>(ts,masks);
+    index_template_ids<<<(ts.total_tokens+255)/256,256>>>(ts,masks,batch,flags+count);
     CUDA_CHECK(cudaGetLastError());
     split_functions<<<count,1>>>(ts,tu,masks,split,flags);
     CUDA_CHECK(cudaGetLastError());
-    std::vector<unsigned> pieces(count),first(count);
-    CUDA_CHECK(cudaMemcpy(pieces.data(),flags,sizeof(unsigned)*count,cudaMemcpyDeviceToHost));
+    std::vector<unsigned> pieces(count+1),first(count);
+    CUDA_CHECK(cudaMemcpy(pieces.data(),flags,sizeof(unsigned)*(count+1),cudaMemcpyDeviceToHost));
 
     // Reserve one slot per TU first. Keep the same peak parser budget as
     // a single maximally split file, even for 96 large inputs.
@@ -33,13 +37,19 @@ bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfil
             jobs.push_back({u,pieces[u]>1?j:Functions,unsigned(jobs.size())});
     }
     unsigned workers=unsigned(jobs.size());
-    CUDA_CHECK(cudaMalloc(&parser,sizeof(Parser)*workers));
+    unsigned templates=pieces[count];
+    unsigned extra=templates<=(Functions-workers)/ScalarTypes ? templates*ScalarTypes : 0;
+    CUDA_CHECK(cudaMalloc(&parser,sizeof(Parser)*(workers+extra)));
     CUDA_CHECK(cudaMalloc(&results,sizeof(Result)*workers));
     CUDA_CHECK(cudaMalloc(&deviceJobs,sizeof(Worker)*workers));
-    CUDA_CHECK(cudaMemset(parser,0,sizeof(Parser)*workers));
+    CUDA_CHECK(cudaMemset(parser,0,sizeof(Parser)*(workers+extra)));
+    if (extra) {
+        lower<<<extra,1>>>(ts,tu,parser,results,masks,nullptr,split,batch,parser+workers,extra);
+        CUDA_CHECK(cudaGetLastError());
+    }
     auto launch=[&]() {
         CUDA_CHECK(cudaMemcpy(deviceJobs,jobs.data(),sizeof(Worker)*jobs.size(),cudaMemcpyHostToDevice));
-        lower<<<unsigned(jobs.size()),1>>>(ts,tu,parser,results,masks,deviceJobs,split);
+        lower<<<unsigned(jobs.size()),1>>>(ts,tu,parser,results,masks,deviceJobs,split,batch,parser+workers,extra);
         CUDA_CHECK(cudaGetLastError());
     };
     launch();
@@ -65,7 +75,7 @@ bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfil
     CUDA_CHECK(cudaFree(split));
     CUDA_CHECK(cudaFree(results));
     CUDA_CHECK(cudaFree(masks));
-    unsigned total=0, largest=0;
+    unsigned total=0, largest=0, reused=0;
     std::vector<OutputSpan> spans;
     for (unsigned u=0;u<count;++u) {
         const size_t head=spans.size();
@@ -78,6 +88,7 @@ bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfil
                 CUDA_CHECK(cudaFree(parser));
                 return false;
             }
+            reused+=result.reused;
             unsigned size=result.size-unsigned(j+1<pieces[u]);
             spans.push_back({slot,total,size,u,0});
             total+=size;
@@ -85,7 +96,7 @@ bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfil
         }
         spans[head].length=total-spans[head].offset;
     }
-    if (getenv("GPUCC_TRACE")) fprintf(stderr,"[TRACE] C++ GPU parser blocks=%u TUs=%u\n",unsigned(spans.size()),count);
+    if (getenv("GPUCC_TRACE")) fprintf(stderr,"[TRACE] C++ GPU parser blocks=%u TUs=%u template workers=%u reused=%u\n",unsigned(spans.size()),count,extra,reused);
     if (ts.src_cap<total+64) {
         CUDA_CHECK(cudaFree(ts.d_src));
         ts.src_cap=total+64;

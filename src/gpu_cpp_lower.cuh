@@ -17,7 +17,11 @@ enum Helper : unsigned {
     Size, Empty, Data, End, Front, Back, At, ArrayFill, Capacity, Push, Pop, Clear, Reserve, Resize, Append, Insert, Erase, CheckedIndex
 };
 struct Signature { unsigned result, count, args[Args]; };
-struct Result { unsigned size, body, at; char error[112]; };
+// Candidates are keyed by source position. An overflowing wave falls back
+// as a whole so atomic reservation order never affects code generation.
+constexpr unsigned ScalarTypes=Double-Int+1, TemplateLimit=Functions/ScalarTypes;
+struct TemplateBatch { unsigned token[TemplateLimit]; };
+struct Result { unsigned size, body, at, reused; char error[112]; };
 enum Lifetime { Ordinary, Elements, HeapElements, PendingObject, CatchOwner, Message, TailStorage, Relocating };
 struct Var { unsigned name, type; bool ref, readonly; unsigned extent=0; bool deduced=false; bool fixed=false; Lifetime lifetime=Ordinary; unsigned guard=0; bool rvalue=false; };
 // Intern derived types. A nonzero width denotes a pointer to an array row.
@@ -45,6 +49,9 @@ struct Node {
 
 struct Parser {
     Result result;
+    const Parser* prepared;
+    unsigned preparedCount, bodyStart, bodyOffset, signaturePointers;
+
     TokenStreamSoA ts;
     const unsigned* templateIds;
     // Single-component scopes retain their token ID. Nested scopes intern
@@ -648,7 +655,8 @@ struct Parser {
             ++pos; spec=literalArgument(); need(TK_GT,"expected end of value argument");
         } else if (kind()==TK_LT && pos+1<ts.total_tokens &&
             (ts.d_kind[pos+1]==TK_INT_KW || ts.d_kind[pos+1]==TK_UNSIGNED ||
-             ts.d_kind[pos+1]==TK_FLOAT_KW || ts.d_kind[pos+1]==TK_DOUBLE)) {
+             ts.d_kind[pos+1]==TK_FLOAT_KW || ts.d_kind[pos+1]==TK_DOUBLE ||
+             (paramName && same(pos+2,paramName)) || (paramSecond && same(pos+2,paramSecond)))) {
             spec=typeArguments();
         }
         if (take(TK_LPAREN)) {
@@ -1379,6 +1387,28 @@ struct Parser {
         } else simple();
         return false;
     }
+    // Keep signature checks, pointer interning and overload registration in
+    // lexical order. Only a self-contained scalar body may be copied.
+    __device__ bool reuseBody() {
+        if (!preparedCount || specialization<Int || specialization>Double ||
+            !paramName || paramSecond || owner || nrecord || nconstant || nalias ||
+            nglobal || ncb || nnodes || exceptions || heap || pairs) return false;
+        for (unsigned i=specialization-Int;i<preparedCount;i+=ScalarTypes) {
+            const Parser& p=prepared[i];
+            if (p.bodyStart!=pos || p.paramName!=paramName || !p.ok() ||
+                p.nfunc!=1 || p.nptr!=p.signaturePointers || p.integerOnly ||
+                p.ncb || p.nrecord || p.serial || p.heap || p.exceptions || p.pairs || p.funcs[0].escaping) continue;
+            for (unsigned t=0;t<Record;++t) if (p.helpers[t] || p.sums[t]) return false;
+            unsigned bytes=p.result.size-p.bodyOffset;
+            if (bytes>sizeof(out)-result.size) return false;
+            memcpy(out+result.size,p.out+p.bodyOffset,bytes);
+            result.size+=bytes;
+            pos=p.pos;
+            ++result.reused;
+            return true;
+        }
+        return false;
+    }
     __device__ void function(unsigned type,unsigned id,bool ce,bool cLink,bool ctor=false,bool dtor=false,bool virt=false) {
         if (nfunc>=Functions) { fail("too many definitions"); return; }
         const unsigned savedNodes=nnodes;
@@ -1483,6 +1513,16 @@ struct Parser {
         if (ctor) initializers(take(TK_COLON));
         if (dtor) activate();
         if (!defaultDtor) need(TK_LBRACE,"expected function body");
+        if (ok() && !ce && !owner && specialization) {
+            bodyStart=pos;
+            bodyOffset=result.size;
+            signaturePointers=nptr;
+            if (reuseBody()) {
+                f.body=0;
+                finishFunction(); nlocal=0; nconstant=saved;
+                return;
+            }
+        }
         if (ce) {
             need(TK_RETURN,"constexpr function requires a single return");
             if (ok()) returnValue();
@@ -1650,10 +1690,16 @@ struct Range { unsigned start, count; };
 struct FunctionRanges { Range ranges[Functions]; };
 struct Worker { unsigned tu, part, slot; };
 struct OutputSpan { unsigned slot, offset, size, tu, length; };
-static __global__ void index_template_ids(TokenStreamSoA ts,unsigned* masks) {
+static __global__ void index_template_ids(TokenStreamSoA ts,unsigned* masks,TemplateBatch* batch,unsigned* candidates) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     bool valid=i<ts.total_tokens;
     bool candidate=i+1<ts.total_tokens && ts.d_kind[i]==TK_IDENT && ts.d_kind[i+1]==TK_LT;
+    if (candidate && ts.d_len[i]==8 && i+5<ts.total_tokens &&
+        ts.d_kind[i+3]==TK_IDENT && ts.d_kind[i+4]==TK_GT && ts.d_kind[i+5]!=TK_STRUCT &&
+        dev_streq_cstr(ts.d_src+ts.d_off[i],8,"template")) {
+        unsigned slot=atomicAdd(candidates,1u);
+        if (slot<TemplateLimit) batch->token[slot]=i;
+    }
     unsigned mask=__ballot_sync(0xffffffffu,candidate);
     bool boundary=valid && ts.d_kind[i]==TK_RBRACE && ts.d_depth[i]==1;
     unsigned ends=__ballot_sync(0xffffffffu,boundary);
@@ -1695,13 +1741,45 @@ static __global__ void split_functions(TokenStreamSoA ts,const TuDesc* tus,const
 }
 
 static __global__ void lower(TokenStreamSoA ts,const TuDesc* tus,Parser* parsers,Result* results,
-                             const unsigned* masks,const Worker* jobs,const FunctionRanges* split) {
+                             const unsigned* masks,const Worker* jobs,const FunctionRanges* split,
+                             const TemplateBatch* batch,Parser* prepared,unsigned preparedCount) {
+    if (!jobs) {
+        // Each specialization gets an independent warp. Reject dependencies
+        // before parsing so a worker cannot resolve a call against a partial TU.
+        unsigned slot=blockIdx.x, start=batch->token[slot/ScalarTypes];
+        Parser& p=prepared[slot];
+        p.ts=ts;
+        p.templateIds=masks;
+        if ((!p.word(start+3,"class") && !p.word(start+3,"typename")) ||
+            p.word(start+6,"class") || p.word(start+6,"constexpr")) return;
+        unsigned brace=start+5;
+        while (brace<ts.total_tokens && ts.d_kind[brace]!=TK_LBRACE) {
+            if (ts.d_kind[brace]==TK_EOF || ts.d_kind[brace]==TK_SEMI || brace-start>128) return;
+            ++brace;
+        }
+        if (brace>=ts.total_tokens || ts.d_kind[brace-1]!=TK_RPAREN) return;
+        unsigned end=ts.d_match[brace];
+        if (end<=brace || end>=ts.total_tokens || ts.d_kind[end]!=TK_RBRACE) return;
+        for (unsigned j=brace+1;j<end;++j) {
+            if (ts.d_kind[j]==TK_EOF || ts.d_kind[j]==TK_COLON ||
+                ((ts.d_kind[j]==TK_IDENT || ts.d_kind[j]==TK_GT) && ts.d_kind[j+1]==TK_LPAREN)) return;
+        }
+        p.ts.total_tokens=end+1;
+        p.paramName=start+4;
+        p.pos=start+5;
+        p.specialization=Int+slot%ScalarTypes;
+        p.definition(false);
+        if (p.pos!=end+1) p.bodyStart=0;
+        return;
+    }
     const Worker job=jobs[blockIdx.x];
     const auto& tu=tus[job.tu];
     Range r{tu.tok_start,tu.tok_count};
     if (job.part!=Functions) r=split[job.tu].ranges[job.part];
     ts.total_tokens=r.start+r.count;
     Parser& parser=parsers[job.slot];
+    parser.prepared=prepared;
+    parser.preparedCount=preparedCount;
     parser.ts=ts;
     parser.templateIds=masks;
     parser.pos=r.start;
