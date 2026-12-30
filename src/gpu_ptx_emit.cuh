@@ -39,7 +39,7 @@ struct Module {
     Error error;
 };
 struct Job { unsigned tu, fn; };
-struct Slice { unsigned size, ptxBytes, offset; Error error; };
+struct Slice { unsigned size, ptxBytes, offset; bool usesExp64; Error error; };
 struct Cursor {
     TokenStreamSoA ts;
     Error* error;
@@ -380,7 +380,7 @@ struct Emitter : Cursor {
     unsigned used, nextReg, nvars, label, sharedBytes;
     unsigned scopeBase, inlineDepth, returnReg, returnLabel;
     struct Product { unsigned reg, left, right, begin, end; } product;
-    bool emitHost;
+    bool emitHost, usesExp64;
     Variable vars[MaxVars];
 
     __device__ void ch(char c) {
@@ -543,6 +543,19 @@ struct Emitter : Cursor {
                   word(id,"__fsub_rn")?"sub.rn.f32 ":"div.rn.f32 ");
             reg(r); comma(a.reg); comma(b.reg); finish();
             return {Float,r};
+        }
+        if (word(id,"exp")) {
+            if (!module->externalMath || module->strict) {
+                fail("double exp requires --external-math without --fp-strict"); return {};
+            }
+            Value a=convert(expression(0,depth+1),Double);
+            require(TK_RPAREN,"expected end of exp argument");
+            unsigned r=fresh();
+            write("{ .param .b64 arg, result;\nst.param.b64 [arg], "); reg(a.reg,'d'); finish();
+            usesExp64=true;
+            write("call (result), gpucc_math_exp, (arg);\nld.param.b64 ");
+            reg(r,'d'); write(", [result];\n}\n");
+            return {Double,r};
         }
         if ((module->externalMath && word(id,"rsqrtf")) || word(id,"log1pf") || word(id,"expf") || word(id,"__expf") || word(id,"logf") || word(id,"tanhf")) {
             if (module->strict) { fail("approximate math unavailable with --fp-strict"); return {}; }
@@ -728,7 +741,8 @@ struct Emitter : Cursor {
     __device__ Value primary(unsigned depth) {
         if (take(TK_LPAREN)) {
             if (fn->role!=Launcher && (kind()==TK_LONG || kind()==TK_INT_KW ||
-                                       kind()==TK_UNSIGNED || kind()==TK_FLOAT_KW || kind()==TK_DOUBLE || word(pos,"size_t"))) {
+                                       kind()==TK_UNSIGNED || kind()==TK_FLOAT_KW || kind()==TK_DOUBLE || word(pos,"size_t") ||
+                                       word(pos,"int64_t") || word(pos,"int32_t") || word(pos,"uint32_t"))) {
                 Type target=type();
                 require(TK_RPAREN,"expected end of cast");
                 return convert(expression(8,depth+1),target);
@@ -827,7 +841,11 @@ struct Emitter : Cursor {
             hostLet(r); ch('a'); number(v->reg); return hostEnd(r);
         }
         if (v->decl.space==Scalar) return {v->decl.type,v->reg};
-        unsigned ptr=address(*v,depth), r=fresh();
+        if (v->decl.space==Global && kind()==TK_QUEST) return {U64,v->reg};
+        return load_element(v,address(*v,depth));
+    }
+    __device__ Value load_element(const Variable* v, unsigned ptr) {
+        unsigned r=fresh();
         write(fn->role==Helper && v->decl.space==Global ? (wide(v->decl.type)?"ld.b64 ":"ld.b32 ") :
               v->decl.space==Local ? (wide(v->decl.type)?"ld.local.b64 ":"ld.local.b32 ") :
               v->decl.type==U8?"ld.global.u8 ":v->decl.type>=U16?"ld.global.u16 ":
@@ -1080,19 +1098,24 @@ struct Emitter : Cursor {
         if (v->decl.readonly) fail("assignment through a const-qualified name");
         if (deref && v->decl.space!=Global) fail("expected a global pointer");
         unsigned ptr=v->decl.space==Scalar ? 0 : deref?v->reg:address(*v,depth);
-        bool add=v->decl.space==Scalar && take(TK_ADD_ASSIGN);
-        if (!add) require(TK_ASSIGN,"expected '='");
+        unsigned compound=take(TK_ADD_ASSIGN)?TK_PLUS:take(TK_SUB_ASSIGN)?TK_MINUS:
+                          take(TK_MUL_ASSIGN)?TK_STAR:take(TK_DIV_ASSIGN)?TK_SLASH:0;
+        Value lhs{};
+        if (compound) {
+            // Reuse the address so a subscript is evaluated only once.
+            lhs=v->decl.space==Scalar ? Value{v->decl.type,v->reg} : load_element(v,ptr);
+        } else require(TK_ASSIGN,"expected '='");
         Value a=expression(0,depth+1);
         // Match CUDA's default contraction for acc += x * y. Only the
         // immediately preceding temporary may be folded. An intervening
         // store, conversion or explicit intermediate retains its rounding.
-        if (add && module->contract && floating(a.type) && v->decl.type==a.type && product.end &&
+        if (compound==TK_PLUS && module->contract && floating(a.type) && v->decl.type==a.type && product.end &&
             product.reg==a.reg && product.end==used && ok()) {
             used=product.begin;
             write("fma.rn"); write(suffix(a.type)); ch(' '); reg(a.reg,bank(a.type)); comma(product.left,a.type);
-            comma(product.right,a.type); comma(v->reg,a.type); finish();
+            comma(product.right,a.type); comma(lhs.reg,a.type); finish();
             product.end=0;
-        } else if (add) a=binary(TK_PLUS,{v->decl.type,v->reg},a);
+        } else if (compound) a=binary(compound,lhs,a);
         a=convert(a,v->decl.type==U8 || v->decl.type==U16?UInt:v->decl.type);
         if (v->decl.type>=Half && a.type!=v->decl.type) fail("expected matching half store");
         require(TK_SEMI,"expected ';' after assignment");
@@ -1452,6 +1475,7 @@ static __global__ void emit_functions(TokenStreamSoA ts, const Module* module, c
     e.text=out+size_t(i)*SliceBytes;
     e.emitHost=emitHost;
     e.emit();
+    slices[i].usesExp64=e.usesExp64;
     slices[i].ptxBytes=emitHost && e.fn->role==Launcher ? 0 : e.used;
     if (emitHost && e.fn->role==Kernel && e.ok()) e.invoke();
     slices[i].size=e.used;

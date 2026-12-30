@@ -145,6 +145,12 @@ conflicts with strict mode. Approximate rsqrtf, expf, __expf, logf and tanhf
 are rejected in strict mode. The separate `--external-math` integration
 requires either `--device-only` or named device entries. It needs a CUDA
 device library and is incompatible with strict mode.
+For a double-precision `exp` call the consuming module must supply
+`gpucc_math_exp` with a 64-bit parameter and result. The Strata bridge
+generates this wrapper. Device code also accepts casts to `int64_t`,
+`int32_t` and `uint32_t`, a global pointer as the condition of `?:`,
+and numeric `+=`, `-=`, `*=` and `/=` on indexed elements. These
+read-modify-write operations are non-atomic.
 
 Run `ctest --test-dir build-win -R strict_ -V`. On each available GPU the
 test compares 65,536 triples per precision across seven binary32 outputs and nine binary64 outputs against

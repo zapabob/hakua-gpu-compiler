@@ -151,9 +151,9 @@ fixtures does not establish reproducibility for arbitrary model inputs.
   per-source flags, global C flags or instrumentation being forwarded.
 - One invocation processes the ten decoder files together. A separate
   batch per SM processes S2 and RMSNorm in one `--next` invocation.
-  The enabled GDN, GR, Hy4 and NCX groups share a single additional CUDA
+  The enabled GDN, GR, elementwise, Hy4 and NCX groups share a single additional CUDA
   context. GDN and GR enter the same parallel device batch when their
-  flags and include directories match. Hy4 and NCX use separate jobs
+  flags and include directories match. Elementwise, Hy4 and NCX use separate jobs
   within that process. An edit to one group regenerates the enabled set.
   The bridge validates all wrappers before writing files and preserves
   timestamps for identical outputs to avoid redundant NVCC builds.
@@ -196,6 +196,17 @@ compare the public API with the original NVCC kernels on each visible GPU.
 The comparison uses explicit rounding and precise division. It covers
 padding and in-place output and checks that the fixture distinguishes the
 two accumulation modes. It does not test an entire inference run.
+
+## Elementwise kernels
+
+Set `-DGPUCC_STRATA_ELEMENTWISE=ON` in the unified build. GPUCC compiles
+four entries from `elementwise.cu`. The remaining kernels and host
+launchers stay with NVCC. SiLU computes the exponential in binary64 via
+the CUDA device library and rounds the result of the division to binary32.
+Run `cmake --build <build> --target gpucc_elementwise_check -j1` to
+compare the Strata API with the original kernels on every visible GPU.
+The embedding test covers 1-, 2-, 4- and 8-bit packed values with and
+without offsets. All comparisons include guard elements after the array.
 
 ## Build with GPUIR as well as GPUCC
 

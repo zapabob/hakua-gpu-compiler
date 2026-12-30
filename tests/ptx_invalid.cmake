@@ -225,3 +225,31 @@ string(REGEX MATCHALL "fma[.]rn[.]f32" fmas "${result}")
 if(NOT rc EQUAL 0 OR NOT entries STREQUAL ".entry choose$1;.entry choose$0" OR NOT fmas STREQUAL "fma.rn.f32")
   message(FATAL_ERROR "incorrect bool specialisation or discarded branch")
 endif()
+
+file(WRITE "${input}" [=[
+__global__ void update(double* x, const double* bias, int64_t n) {
+  const int64_t i=(int64_t)blockIdx.x*blockDim.x+threadIdx.x;
+  if (i>=n) return;
+  x[i]*=2.0;
+  x[i]+=bias ? bias[i] : 1.0;
+  x[i]-=1.0;
+  x[i]/=exp(x[i]);
+}
+]=])
+reject("${input}" "double exp requires" --device-only)
+execute_process(COMMAND "${compiler}" --device-only --external-math "${input}" -o "${ptx}"
+                RESULT_VARIABLE rc TIMEOUT 60)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "failed external double math compilation")
+endif()
+file(READ "${ptx}" result)
+foreach(op IN ITEMS "mul.rn.f64" "add.rn.f64" "sub.rn.f64" "div.rn.f64"
+                    ".extern .func (.param .b64 result) gpucc_math_exp(.param .b64 arg)"
+                    "call (result), gpucc_math_exp, (arg)" "setp.eq.u64")
+  string(FIND "${result}" "${op}" found)
+  if(found EQUAL -1)
+    message(FATAL_ERROR "missing ${op}")
+  endif()
+endforeach()
+file(WRITE "${input}" "__global__ void bad(const float* x){x[0]*=2.0f;}")
+reject("${input}" "assignment through a const-qualified name" --device-only)

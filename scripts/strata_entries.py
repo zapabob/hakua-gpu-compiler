@@ -9,6 +9,12 @@ from pathlib import Path
 
 # CUDA inline PTX constraints in source parameter order.
 GROUPS = {
+    "elementwise": {
+        "embedding_gather_kernel": "llllrrrl",
+        "scale_kernel": "llf",
+        "add_kernel": "lll",
+        "silu_kernel": "ll",
+    },
     "gr": {
         "down_silu": "lrf",
         "pre_gated": "lllrrf",
@@ -61,7 +67,7 @@ def inline(name: str, abi: str, params: str, module: str) -> str:
         label = re.search(r"\b(\w+)$", arg)
         if not label:
             raise ValueError(arg)
-        kind = "l" if "*" in arg or arg.startswith("long long ") else {"float": "f", "int": "r"}[arg.split()[0]]
+        kind = "l" if "*" in arg or arg.startswith(("long long ", "int64_t ")) else {"float": "f", "int": "r"}[arg.split()[0]]
         ty, reg, bits = ("u64", "d", 64) if code == "l" else ("b32", "r", 32)
         if kind != code or param.strip() != f".param .{ty} arg{i}":
             raise ValueError(f"ABI changed for {name} argument {arg}")
@@ -226,17 +232,19 @@ def render(args: Entry, module: str) -> dict[Path, str]:
     header = prefix + ns + "\n".join(declarations) + "\n}\n"
     helpers = []
     for name in sorted(set(re.findall(r"call \(result\), gpucc_math_(\w+),", module))):
-        if name not in {"logf", "log1pf", "tanhf", "expf", "fast_expf", "rsqrtf"}:
+        if name not in {"exp", "logf", "log1pf", "tanhf", "expf", "fast_expf", "rsqrtf"}:
             raise ValueError(f"unexpected math symbol {name}")
         intrinsic = "__expf" if name == "fast_expf" else name
+        scalar = "double" if name == "exp" else "float"
         helpers.append(
-            f'extern "C" __device__ __noinline__ float gpucc_math_{name}(float x) '
+            f'extern "C" __device__ __noinline__ {scalar} gpucc_math_{name}({scalar} x) '
             f'{{ return {intrinsic}(x); }}\n'
         )
     compiled = include + "".join(helpers) + ns + "\n".join(kernels) + "\n}\n"
-    if args.group in ("gdn", "gr"):
+    if args.group in ("gdn", "gr", "elementwise"):
         compiled = compiled.replace("gpucc_math_", f"gpucc_{args.group}_math_")
     anchor = {"hy4": "using namespace hy4;", "ncx": "namespace ncx::sm120 {",
+              "elementwise": "namespace strata::kernels {",
               "gr": "namespace strata::kernels {", "gdn": "namespace strata::kernels {"}[args.group]
     start = unique("^" + re.escape(anchor) + "$", source).start()
     source = source[:start] + include + source[start:]

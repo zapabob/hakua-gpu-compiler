@@ -125,6 +125,10 @@ bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, i
         const auto& host=modules[tu];
         std::string header=".version 8.7\n.target sm_"+std::to_string(sm)+"\n.address_size 64\n\n";
         std::string wrappers;
+        bool usesExp64=false;
+        for (unsigned i=0;i<host.count;++i) usesExp64 |= info[job+i].usesExp64;
+        if (usesExp64)
+            header+=".extern .func (.param .b64 result) gpucc_math_exp(.param .b64 arg);\n";
         if (entries.externalMath)
             for (const char* name:{"tanhf","logf","log1pf","fast_expf","expf","rsqrtf"})
                 header+=std::string(".extern .func (.param .b32 result) gpucc_math_")+name+"(.param .b32 arg);\n";
