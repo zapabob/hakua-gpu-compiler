@@ -53,6 +53,14 @@ The last command selects `reverse_blocks` from the sample. Repeat the option to 
 
 GPU C++ and CUDA batches allow up to 96 files per wave. Reduce `--batch-size` if memory is tight. Earlier waves may have written files when a later wave fails. For C, set `GPUCC_TRACE=1` to see the parse grid and scratch allocation. The parser chooses one, two or four lanes per warp. To benchmark other limits, use `GPUCC_PARSE_LPW=1` to `8` and `GPUCC_PARSE_WPS=2` to `24`. Grid size alone cannot tell you how many threads run at once.
 
+Use `--next` between independent jobs to reuse one CUDA context. Each job has its own flags. Jobs run in order, with GPU parallelism inside each batch. Use `-c` for C and C++. Linking and the host C++ backend are excluded. The first failure stops the sequence.
+
+```powershell
+.\build-win\gpucc.exe -c tests\win64_min.c -o build-win\tiny.obj --next -c tests\cpp_ranges.cpp -o build-win\ranges.obj --next --fp-strict tests\fp_ops.cu -o build-win\ops.ptx
+```
+
+For CUDA binary32 arithmetic, `--fp-strict` requests round-to-nearest, ties-to-even, preserves subnormals and rejects approximate maths. Explicit `fmaf` still rounds once. See [floating-point verification](docs/cuda.md#floating-point-verification) for the scope and limitations.
+
 ### Build Strata on Windows
 
 The [Strata guide](docs/strata.md) explains how to use gpucc without editing the engine checkout. The CMake hook compiles the ten bundled Zstd decoder sources together. Three optional settings extend its scope.
@@ -120,6 +128,14 @@ echo $?  # 42
 最後の例ではサンプル内の `reverse_blocks` を選択します。オプションを繰り返すと最大 16 本まで選べます。GPU が翻訳単位ごとに 128 ブロック × 128 スレッドで定義を検索し、選択したカーネルだけをコンパイルします。
 
 GPU 版 C++ と CUDA は一度に最大 96 ファイルを処理します。メモリが足りない場合は `--batch-size` を小さくしてください。途中で失敗した場合、それまでの出力は残ります。C では `GPUCC_TRACE=1` で構文解析のグリッドと作業メモリを確認できます。通常は 1 ワープあたり 1、2、4 レーンを自動選択します。比較計測では `GPUCC_PARSE_LPW` を 1～8、`GPUCC_PARSE_WPS` を 2～24 に設定できます。実際の同時実行数はレジスターや共有メモリの使用量にも左右されます。
+
+独立した処理を `--next` で区切ると、CUDA の初期化を共有できます。オプションは処理ごとに指定します。各処理は順に実行し、バッチの内部を GPU で並列化します。C と C++ には `-c` が必要です。リンクとホスト版 C++ は対象外で、最初の失敗で停止します。
+
+```powershell
+.\build-win\gpucc.exe -c tests\win64_min.c -o build-win\tiny.obj --next -c tests\cpp_ranges.cpp -o build-win\ranges.obj --next --fp-strict tests\fp_ops.cu -o build-win\ops.ptx
+```
+
+CUDA の単精度演算では、`--fp-strict` で最近接偶数丸めを指定し、非正規化数を保持して近似演算を拒否します。明示した `fmaf` は丸めを 1 回だけ行います。[浮動小数点の検証範囲](docs/cuda.md#floating-point-verification)も参照してください。
 
 ### Windows で Strata をビルドする
 

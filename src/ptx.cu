@@ -84,16 +84,19 @@ bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, i
     }
     index_functions<<<count,1>>>(ts,tus,module.data,deviceOnly,entries,sm);
     CUDA_CHECK(cudaGetLastError());
-    std::vector<Module> modules(count);
-    CUDA_CHECK(cudaMemcpy(modules.data(),module.data,sizeof(Module)*count,cudaMemcpyDeviceToHost));
-    std::vector<Job> jobs;
-    for (unsigned i=0;i<count;++i) {
-        if (diagnose(modules[i].error)) return false;
-        for (unsigned j=0;j<modules[i].count;++j) jobs.push_back({i,j});
+    Buffer<ModuleInfo> summaries(count);
+    Buffer<Job> deviceJobs(count*MaxFunctions);
+    CUDA_CHECK(cudaMemset(summaries.data,0,sizeof(ModuleInfo)*count));
+    prepare_functions<<<dim3(entries.count?entries.count:MaxFunctions,count),128>>>(
+        ts,module.data,deviceJobs.data,summaries.data);
+    CUDA_CHECK(cudaGetLastError());
+    std::vector<ModuleInfo> modules(count);
+    CUDA_CHECK(cudaMemcpy(modules.data(),summaries.data,sizeof(ModuleInfo)*count,cudaMemcpyDeviceToHost));
+    unsigned n=0;
+    for (const auto& m:modules) {
+        if (diagnose(m.error)) return false;
+        n+=m.count;
     }
-    unsigned n=unsigned(jobs.size());
-    Buffer<Job> deviceJobs(n);
-    CUDA_CHECK(cudaMemcpy(deviceJobs.data,jobs.data(),n*sizeof(Job),cudaMemcpyHostToDevice));
     Buffer<Slice> slices(n);
     Buffer<char> text(n*SliceBytes), packed(n*SliceBytes);
     Buffer<unsigned> cursor(1);
@@ -122,12 +125,10 @@ bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, i
         const auto& host=modules[tu];
         std::string header=".version 8.7\n.target sm_"+std::to_string(sm)+"\n.address_size 64\n\n";
         std::string wrappers;
-        for (unsigned i=0;i<host.count;++i) {
-            if (host.functions[i].dynamic) {
-                header+=".extern .shared .align 4 .b8 $gpucc_dynamic[];\n";
-                break;
-            }
-        }
+        if (entries.externalMath)
+            for (const char* name:{"tanhf","logf","fast_expf","expf"})
+                header+=std::string(".extern .func (.param .b32 result) gpucc_math_")+name+"(.param .b32 arg);\n";
+        if (host.dynamic) header+=".extern .shared .align 4 .b8 $gpucc_dynamic[];\n";
         for (unsigned i=0;i<host.count;++i) {
             const Slice& slice=info[job++];
             const char* data=chunk.data()+slice.offset;

@@ -37,12 +37,12 @@ RTTI, ranges, smart pointers and a vector of owning objects. The
 Use `.cpp`, `.cc` or `.cxx` sources with Arch D. Pass `-c --outdir <dir>`
 to compile multiple sources in parallel. Each wave accepts up to 96 inputs.
 After preprocessing and lexing, GPU warps index candidate template IDs.
-Each translation unit in a batch has a separate GPU parser. For a single
-flat source with at least 64 tokens, the index also marks outer closing
-braces. When the input consists of independent free functions, up to 256
-GPU blocks parse and lower them in parallel. The compiler verifies that
+For each translation unit with at least 64 tokens, the index also marks
+outer closing braces. Up to 256 GPU blocks per wave parse independent free
+functions across files. Each file reserves one parser before splitting
+larger files with the remaining budget. The compiler verifies that
 names are distinct and no shared helpers are needed. If the split cannot
-be validated, the GPU reprocesses the whole source in declaration order.
+be validated, the GPU reprocesses only that file in declaration order.
 This can cost extra time on dependent calls. `GPUCC_TRACE=1` reports the
 number of parser blocks used for the accepted output. Parallel copies
 assemble the lowered C buffers in device memory.

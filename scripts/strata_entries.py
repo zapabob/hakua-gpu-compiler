@@ -32,7 +32,7 @@ def unique(pattern: str, source: str) -> re.Match[str]:
 def inline(name: str, abi: str, params: str, module: str) -> str:
     """Bind gpucc PTX input registers to nvcc inline assembly operands."""
     pattern = rf"^\.visible \.entry {name}\((.*)\)\n(?:\.maxntid .*\n)?"
-    entry = unique(pattern + r"\{\n([\s\S]*?)\n\}$", module)
+    entry = unique(pattern + r"\{\n([\s\S]*?)\n\}\n(?=\n|\Z)", module)
     body = entry[2].removesuffix("ret;").replace("%", "%%")
     operands = []
     for i, (arg, param, code) in enumerate(
@@ -51,7 +51,7 @@ def inline(name: str, abi: str, params: str, module: str) -> str:
         if body.count(load) != 1:
             raise ValueError(f"missing {load}")
         body = body.replace(load, f"mov.b{bits} %%{reg}{i}, %{i};")
-    if "ld.param" in body or "ret;" in body:
+    if re.search(r"ld\.param\.[^\n]*\[arg\d+\]", body) or "ret;" in body:
         raise ValueError(f"unsupported control flow or parameter in {name}")
     # Avoid shadowing nvcc operand registers (e.g. %r1) inside the block.
     body = re.sub(r"%%([rdhp])(?=[0-9<])", r"%%gpucc_\1", body)
@@ -91,7 +91,7 @@ def main() -> None:
     ptx = args.output.with_suffix(".ptx")
     sm = 120 if args.group == "ncx" else 86
     subprocess.run(
-        [args.compiler, f"-arch=sm_{sm}"]
+        [args.compiler, "--external-math", f"-arch=sm_{sm}"]
         + [f"--device-entry={name}" for name in group]
         + [f"-I{args.include}", f"-I{args.source.parent}"]
         + (["-DHY4_CUDA=1"] if args.group == "hy4" else [])
@@ -99,11 +99,13 @@ def main() -> None:
         check=True,
     )
     module = ptx.read_text(encoding="utf8")
+    originals = []
     kernels = []
     declarations = []
     for name, (match, end) in sorted(
         defs.items(), key=lambda item: item[1][1], reverse=True
     ):
+        originals.append(source[match.start() : end])
         body = inline(name, group[name], match[1], module)
         kernels.append(match[0] + body + "}")
         declarations.append("extern " + match[0][:-1].rstrip() + ";")
@@ -121,10 +123,21 @@ def main() -> None:
         args.output.with_suffix(".cuh"),
         prefix + ns + "\n".join(declarations) + "\n}\n",
     )
+    helpers = []
+    for name in sorted(set(re.findall(r"call \(result\), gpucc_math_(\w+),", module))):
+        if name not in {"logf", "tanhf", "expf", "fast_expf"}:
+            raise ValueError(f"unexpected math symbol {name}")
+        intrinsic = "__expf" if name == "fast_expf" else name
+        helpers.append(
+            f'extern "C" __device__ __noinline__ float gpucc_math_{name}(float x) '
+            f'{{ return {intrinsic}(x); }}\n'
+        )
     update(
         args.output.with_suffix(".kernels.cu"),
-        include + ns + "\n".join(kernels) + "\n}\n",
+        include + "".join(helpers) + ns + "\n".join(kernels) + "\n}\n",
     )
+    # Test-only NVCC reference. Preserve the exact original kernel bodies.
+    update(args.output.with_suffix(".reference.cuh"), "\n".join(originals) + "\n")
     anchor = "using namespace hy4;" if args.group == "hy4" else "namespace ncx::sm120 {"
     start = unique("^" + re.escape(anchor) + "$", source).start()
     source = source[:start] + include + source[start:]

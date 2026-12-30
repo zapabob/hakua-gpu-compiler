@@ -6,12 +6,44 @@
 #include <cmath>
 #include <initializer_list>
 #include <cstdio>
+#include <cstring>
 #include "hy4.cuh"
 using namespace gpucc_hy4;
 #ifdef TEST_NCX
 #include "ncx.cuh"
 using namespace gpucc_ncx;
 #endif
+namespace reference {
+#define __shfl_xor(value, offset) __shfl_xor_sync(0xffffffffu, value, offset, 32)
+#include "hy4.reference.cuh"
+#undef __shfl_xor
+#ifdef TEST_NCX
+namespace sm {
+__device__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
+__device__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+}
+#include "ncx.reference.cuh"
+#endif
+}
+
+static int mismatches;
+template<class T>
+static void compare(const char* name, const T* got, const T* expected, int count) {
+    int bad=0;
+    for (int i=0;i<count;++i) {
+        if (!std::memcmp(got+i,expected+i,sizeof(T))) continue;
+        if (!bad) {
+            unsigned g=0,e=0;
+            std::memcpy(&g,got+i,sizeof(T));
+            std::memcpy(&e,expected+i,sizeof(T));
+            std::fprintf(stderr,"%s[%d] gpucc=%08x nvcc=%08x\n",name,i,g,e);
+        }
+        ++bad;
+    }
+    std::printf("%s mismatched=%d/%d\n",name,bad,count);
+    mismatches+=bad;
+}
+
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "failed line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 #define SYNC() CHECK(cudaDeviceSynchronize() == cudaSuccess)
 int main() {
@@ -65,6 +97,67 @@ int main() {
     }
     cudaFree(b);
 #endif
+    // Compare output representations, including signed zeros, across
+    // many independent reductions, ties, magnitudes and partial blocks.
+    constexpr int rows=128, cols=2048, n=rows*cols;
+    float* data;
+    int *a, *ref;
+    __half *ha, *hr;
+    CHECK(cudaMallocManaged(&data,n*sizeof(float))==cudaSuccess);
+    CHECK(cudaMallocManaged(&a,n*sizeof(int))==cudaSuccess);
+    CHECK(cudaMallocManaged(&ref,n*sizeof(int))==cudaSuccess);
+    CHECK(cudaMallocManaged(&ha,n*sizeof(__half))==cudaSuccess);
+    CHECK(cudaMallocManaged(&hr,n*sizeof(__half))==cudaSuccess);
+    a[0]=ref[0]=0;
+    k_hy4_arch_probe<<<1,1>>>(a);
+    reference::k_hy4_arch_probe<<<1,1>>>(ref);
+    SYNC();
+    compare("probe",a,ref,1);
+    unsigned seed=7;
+    for (int i=0;i<n;++i) {
+        seed=1664525u*seed+1013904223u;
+        data[i]=float(int(seed>>12)-524288)*(1.f/65536.f);
+        if ((i%cols)<64 && (i/cols)%2) data[i]+=14.f;
+    }
+    for (int i=0;i<rows*64;++i) a[i]=ref[i]=63-i%64;
+    k_dfly_logp_top64<<<rows,1024>>>(data,cols,a,ha,ha+rows*64);
+    reference::k_dfly_logp_top64<<<rows,1024>>>(data,cols,ref,hr,hr+rows*64);
+    SYNC();
+    compare("top64-index",a,ref,rows*64);
+    compare("top64-logp",ha,hr,rows*64);
+    compare("top64-tail",ha+rows*64,hr+rows*64,rows);
+#ifdef TEST_NCX
+    auto* ba=reinterpret_cast<__nv_bfloat16*>(ha);
+    auto* br=reinterpret_cast<__nv_bfloat16*>(hr);
+    auto* fa=reinterpret_cast<float*>(a);
+    auto* fr=reinterpret_cast<float*>(ref);
+    data[0]=-0.f;
+    data[1]=0.f;
+    k_f32_to_bf16_sm120<<<n/256,256>>>(data,ba,n);
+    reference::k_f32_to_bf16_sm120<<<n/256,256>>>(data,br,n);
+    SYNC();
+    compare("f32-bf16",ba,br,n);
+    k_bf16_to_f32_sm120<<<n/256,256>>>(br,fa,n);
+    reference::k_bf16_to_f32_sm120<<<n/256,256>>>(br,fr,n);
+    SYNC();
+    compare("bf16-f32",fa,fr,n);
+    k_bf16_scale_to_f32_sm120<<<n/256,256>>>(br,fa,n,1.2345f);
+    reference::k_bf16_scale_to_f32_sm120<<<n/256,256>>>(br,fr,n,1.2345f);
+    SYNC();
+    compare("bf16-scale",fa,fr,n);
+    for (float cap : {0.f,2.f,3.14159f}) {
+        k_bf16_relu2_to_f32_sm120<<<n/256,256>>>(br,fa,n,cap);
+        reference::k_bf16_relu2_to_f32_sm120<<<n/256,256>>>(br,fr,n,cap);
+        SYNC();
+        compare("bf16-relu2",fa,fr,n);
+    }
+    k_bf16_to_f16_sm120<<<n/256,256>>>(br,ha,n);
+    reference::k_bf16_to_f16_sm120<<<n/256,256>>>(br,reinterpret_cast<__half*>(ref),n);
+    SYNC();
+    compare("bf16-f16",ha,reinterpret_cast<__half*>(ref),n);
+#endif
+    cudaFree(data); cudaFree(a); cudaFree(ref); cudaFree(ha); cudaFree(hr);
+    CHECK(!mismatches);
     cudaFree(x);
     cudaFree(y);
     cudaFree(ids);

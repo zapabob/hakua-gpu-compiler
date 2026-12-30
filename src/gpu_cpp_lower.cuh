@@ -1617,92 +1617,100 @@ struct Parser {
 
 // Every warp filters 32 possible template-id starts. Keep candidates in
 // lexical order so lookup stays deterministic across different GPU models.
-struct FunctionRanges {
-    unsigned count, invalid;
-    TuDesc ranges[Functions];
-};
-static __global__ void index_template_ids(TokenStreamSoA ts,unsigned* masks,FunctionRanges* split) {
+struct Range { unsigned start, count; };
+struct FunctionRanges { Range ranges[Functions]; };
+struct Worker { unsigned tu, part, slot; };
+struct OutputSpan { unsigned slot, offset, size, tu, length; };
+static __global__ void index_template_ids(TokenStreamSoA ts,unsigned* masks) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    bool valid=i<ts.total_tokens;
     bool candidate=i+1<ts.total_tokens && ts.d_kind[i]==TK_IDENT && ts.d_kind[i+1]==TK_LT;
     unsigned mask=__ballot_sync(0xffffffffu,candidate);
-    if (!(i&31) && i<ts.total_tokens) masks[i>>5]=mask;
-    if (!split) return;
-    // Top-level declarations and template heads need ordered lookup.
-    bool valid=i<ts.total_tokens;
     bool boundary=valid && ts.d_kind[i]==TK_RBRACE && ts.d_depth[i]==1;
     unsigned ends=__ballot_sync(0xffffffffu,boundary);
-    if (!(i&31) && valid) masks[((ts.total_tokens+31)>>5)+(i>>5)]=ends;
-    if (valid && ts.d_depth[i]==0 && (ts.d_kind[i]==TK_SEMI || ts.d_kind[i]==TK_LT))
-        atomicExch(&split->invalid,1u);
+    bool ordered=valid && ts.d_depth[i]==0 && (ts.d_kind[i]==TK_SEMI || ts.d_kind[i]==TK_LT);
+    unsigned serial=__ballot_sync(0xffffffffu,ordered);
+    if (!(i&31) && valid) {
+        unsigned words=(ts.total_tokens+31)>>5;
+        masks[i>>5]=mask;
+        masks[words+(i>>5)]=ends;
+        masks[2*words+(i>>5)]=serial;
+    }
 }
 
-// Only the sparse boundary masks are traversed serially. The expensive
-// expression parsing, overload resolution and lowering run independently.
-static __global__ void split_functions(TokenStreamSoA ts,const unsigned* masks,FunctionRanges* split) {
-    if (split->invalid) return;
-    unsigned words=(ts.total_tokens+31)>>5, start=0, count=0;
-    for (unsigned w=0;w<words;++w) {
-        unsigned bits=masks[words+w];
+// Adjacent TUs can share a mask word. Mask both edges before checking
+// ordered declarations, otherwise a template can serialise its neighbour.
+static __global__ void split_functions(TokenStreamSoA ts,const TuDesc* tus,const unsigned* masks,
+                                       FunctionRanges* split,unsigned* counts) {
+    unsigned u=blockIdx.x;
+    const auto& tu=tus[u];
+    counts[u]=1;
+    if (tu.tok_count<64) return;
+    unsigned words=(ts.total_tokens+31)>>5, start=tu.tok_start, count=0;
+    unsigned limit=start+tu.tok_count;
+    for (unsigned w=start>>5;w*32<limit;++w) {
+        unsigned valid=~0u;
+        if (w*32<tu.tok_start) valid<<=(tu.tok_start&31);
+        if (limit-w*32<32) valid&=(1u<<(limit-w*32))-1;
+        if (masks[2*words+w]&valid) return;
+        unsigned bits=masks[words+w]&valid;
         while (bits) {
             unsigned end=32*w+__ffs(bits);
             if (count==Functions || ts.d_match[end-1]<start || ts.d_match[end-1]>=end-1) return;
-            TuDesc& range=split->ranges[count++];
-            range.tok_start=start;
-            range.tok_count=end-start;
+            split[u].ranges[count++]={start,end-start};
             start=end;
             bits&=bits-1;
         }
     }
-    if (count>=2 && start+1==ts.total_tokens && ts.d_kind[start]==TK_EOF) split->count=count;
+    if (count>=2 && start+1==limit && ts.d_kind[start]==TK_EOF) counts[u]=count;
 }
 
 static __global__ void lower(TokenStreamSoA ts,const TuDesc* tus,Parser* parsers,Result* results,
-                             const unsigned* masks) {
-    unsigned i=blockIdx.x;
-    const auto& tu=tus[i];
-    // Keep absolute token indices for matching delimiters and source offsets.
-    // Cap lookahead so template discovery cannot cross translation units.
-    ts.total_tokens=tu.tok_start+tu.tok_count;
-    Parser& parser=parsers[i];
+                             const unsigned* masks,const Worker* jobs,const FunctionRanges* split) {
+    const Worker job=jobs[blockIdx.x];
+    const auto& tu=tus[job.tu];
+    Range r{tu.tok_start,tu.tok_count};
+    if (job.part!=Functions) r=split[job.tu].ranges[job.part];
+    ts.total_tokens=r.start+r.count;
+    Parser& parser=parsers[job.slot];
     parser.ts=ts;
     parser.templateIds=masks;
-    parser.pos=tu.tok_start;
+    parser.pos=r.start;
     parser.run();
-    results[i]=parser.result;
+    results[job.slot]=parser.result;
 }
 
 // A speculative result is usable only for independent free functions.
 // Calls needing another declaration, shared helpers and overload sets are
 // resolved by the ordered GPU parser before anything reaches the C backend.
-static __global__ void validate_split(const Parser* parsers,FunctionRanges* split) {
+static __global__ void validate_split(const Parser* parsers,const Worker* jobs,unsigned* invalid) {
     unsigned i=blockIdx.x;
+    Worker job=jobs[i];
+    if (job.part==Functions) return;
     const Parser& p=parsers[i];
     if (p.result.error[0] || p.nfunc!=1 || p.nrecord || p.nglobal || p.nconstant ||
         p.nalias || p.ncb || p.scopeCount || p.funcs[0].ns || p.funcs[0].specialization ||
         p.result.size!=p.result.body || !p.result.size || p.pos!=p.ts.total_tokens) {
-        if (!threadIdx.x) atomicExch(&split->invalid,1u);
+        if (!threadIdx.x) atomicExch(invalid+job.tu,1u);
         return;
     }
-    for (unsigned j=threadIdx.x;j<i;j+=blockDim.x)
+    for (unsigned j=i-job.part+threadIdx.x;j<i;j+=blockDim.x)
         if (!parsers[j].result.error[0] && p.same(p.funcs[0].name,parsers[j].funcs[0].name))
-            atomicExch(&split->invalid,1u);
+            atomicExch(invalid+job.tu,1u);
 }
 
 // Rotate helper definitions ahead of their uses while packing every TU in
 // parallel. The lexer expects the body terminator to remain the last byte.
-static __global__ void pack_cpp(const Parser* parsers,TuDesc* tus,char* out,bool join,unsigned total) {
-    unsigned i=blockIdx.y;
-    const Parser& p=parsers[i];
+static __global__ void pack_cpp(const Parser* parsers,TuDesc* tus,char* out,const OutputSpan* spans) {
+    const OutputSpan span=spans[blockIdx.y];
+    const Parser& p=parsers[span.slot];
     unsigned prefix=p.result.size-p.result.body;
-    unsigned base=0;
-    for (unsigned j=0;j<i;++j) base+=parsers[j].result.size-unsigned(join);
-    if (!blockIdx.x && !threadIdx.x && (!join || !i)) {
-        tus[i].pp_off=base;
-        tus[i].pp_len=join?total:p.result.size;
-        tus[i].tok_start=tus[i].tok_count=0;
+    if (!blockIdx.x && !threadIdx.x && span.length) {
+        tus[span.tu].pp_off=span.offset;
+        tus[span.tu].pp_len=span.length;
+        tus[span.tu].tok_start=tus[span.tu].tok_count=0;
     }
-    unsigned size=p.result.size-unsigned(join && i+1<gridDim.y);
-    for (unsigned j=blockIdx.x*blockDim.x+threadIdx.x;j<size;j+=gridDim.x*blockDim.x)
-        out[base+j]=p.out[j<prefix?p.result.body+j:j-prefix];
+    for (unsigned j=blockIdx.x*blockDim.x+threadIdx.x;j<span.size;j+=gridDim.x*blockDim.x)
+        out[span.offset+j]=p.out[j<prefix?p.result.body+j:j-prefix];
 }
 } // namespace gpucc_cpp

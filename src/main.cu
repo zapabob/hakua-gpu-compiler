@@ -134,6 +134,9 @@ static void print_usage(FILE* fp) {
         "  .cpp, .cc, .cxx        Experimental C++ subset, one translation unit (Arch D)\n"
         "  --emit-host            Emit C++17 Driver API wrappers with embedded PTX (.launch.hpp)\n"
         "  --device-entry=NAME    Extract a named global kernel (repeat for multiple entries)\n"
+        "  --external-math        Use external GPU math functions for named kernels\n"
+        "  --fp-strict            PTX round-to-nearest, no contraction or approximate math\n"
+        "  --fp-contract=fast     Allow PTX fused multiply-accumulate for += products\n"
         "  --device-only          Emit PTX from device definitions, skipping host code\n"
         "  --ptx, -ptx            Emit device PTX for one .cu file (automatic for .cu)\n"
         "  -arch=sm_86|sm_120     Select PTX target (default sm_86)\n"
@@ -160,6 +163,7 @@ static void print_usage(FILE* fp) {
 
 #endif
         "  --profile              Print per-stage GPU pipeline timings\n"
+        "  --next                 Start another GPU object/PTX job in this process\n"
         "  -h, --help             Show this help message\n"
         "\n"
 
@@ -200,6 +204,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             opt.cpp_std=a.substr(5);
             continue;
         }
+        if (a=="--fp-strict") { opt.entries.strict=true; continue; }
+        if (a=="--fp-contract=fast") { opt.entries.contract=true; continue; }
+        if (a=="--external-math") { opt.entries.externalMath=true; continue; }
         if (a.rfind("--device-entry=",0)==0) {
             std::string id=a.substr(15);
             if (id.empty() || id.size()>=sizeof(opt.entries.names[0]) || opt.entries.count>=16 ||
@@ -286,6 +293,18 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     for (const auto& input : opt.inputs)
         if ((has_suffix(input,".cpp") || has_suffix(input,".cc") || has_suffix(input,".cxx")) &&
             !(opt.entries.count && has_suffix(input,".hip.cpp"))) opt.cpp=true;
+    if (opt.entries.contract && (!opt.ptx_sm || opt.entries.strict)) {
+        fprintf(stderr,"gpucc: --fp-contract=fast requires CUDA input without --fp-strict\n");
+        return false;
+    }
+    if (opt.entries.strict && (!opt.ptx_sm || opt.entries.externalMath)) {
+        fprintf(stderr,"gpucc: --fp-strict requires CUDA input without --external-math\n");
+        return false;
+    }
+    if (opt.entries.externalMath && !opt.entries.count) {
+        fprintf(stderr,"gpucc: --external-math requires --device-entry\n");
+        return false;
+    }
     if (opt.host_cpp && !opt.cpp) {
         fprintf(stderr,"gpucc: host C++ backend requires a C++ source\n");
         return false;
@@ -1557,6 +1576,42 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
 
 #include "host_cpp.hpp"
 
+// One CUDA context for a sequence of independently configured GPU batches.
+// Parse every group before opening outputs. Do not share flags or host
+// linking state, and stop before running any job after a failed compile.
+static int run_sequence(int argc, char** argv) {
+    std::vector<CliOpts> jobs;
+    for (int start=1, end=1; end<=argc; ++end) {
+        if (end<argc && strcmp(argv[end],"--next")) continue;
+        jobs.emplace_back();
+        auto& opt=jobs.back();
+#ifdef _WIN32
+        opt.compile_flags |= CF_TARGET_WIN64;
+#endif
+        std::vector<char*> args{argv[0]};
+        args.insert(args.end(),argv+start,argv+end);
+        args.push_back(nullptr);
+        if (start==end || !parse_cli_opts(int(args.size()-1),args.data(),opt) ||
+            opt.host_cpp || opt.arch!=ARCH_D_IR_PIPELINE ||
+            !opt.emit_archive.empty() || !opt.link_inputs.empty() || !opt.link_flags.empty() ||
+            (!opt.ptx_sm && !opt.compile_only)) {
+            fprintf(stderr,"gpucc: invalid --next job %zu (use -c for C/C++ or supply CUDA sources)\n",jobs.size());
+            return 1;
+        }
+        start=end+1;
+    }
+    DaemonState state;
+    state.init_once();
+    for (size_t i=0;i<jobs.size();++i) {
+        int rc=run_compile(jobs[i],&state);
+        if (rc) {
+            fprintf(stderr,"gpucc: --next job %zu failed\n",i+1);
+            return rc;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
 
 #ifdef _WIN32
@@ -1591,6 +1646,14 @@ int main(int argc, char** argv) {
 #endif
     // Enable lazy CUDA module loading BEFORE first CUDA runtime call!
     setenv("CUDA_MODULE_LOADING", "LAZY", 0);
+
+    for (int i=1;i<argc;++i) {
+        if (!strcmp(argv[i],"--next")) {
+            int rc=run_sequence(argc,argv);
+            fflush(nullptr);
+            _exit(rc);
+        }
+    }
 
     CliOpts opt;
 #ifdef _WIN32

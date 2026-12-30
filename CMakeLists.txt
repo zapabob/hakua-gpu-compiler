@@ -18,7 +18,17 @@ if(BUILD_TESTING)
   add_executable(ptx_driver tests/ptx_driver.cpp)
   target_compile_features(ptx_driver PRIVATE cxx_std_17)
   target_link_libraries(ptx_driver PRIVATE CUDA::cuda_driver)
+  add_executable(fp_reference tests/ieee754.cu)
+  target_link_libraries(fp_reference PRIVATE CUDA::cuda_driver)
+  target_compile_options(fp_reference PRIVATE --fmad=false --ftz=false --prec-div=true --prec-sqrt=true)
+  set_target_properties(fp_reference PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES)
   foreach(sm IN ITEMS 86 120)
+    set(strict_ptx "${CMAKE_CURRENT_BINARY_DIR}/strict_${sm}.ptx")
+    add_test(NAME strict_emit_${sm} COMMAND gpucc --fp-strict -arch=sm_${sm}
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/fp_ops.cu" -o "${strict_ptx}")
+    add_test(NAME strict_bits_${sm} COMMAND fp_reference "${strict_ptx}" "${sm}")
+    set_tests_properties(strict_emit_${sm} PROPERTIES FIXTURES_SETUP strict_${sm})
+    set_tests_properties(strict_bits_${sm} PROPERTIES FIXTURES_REQUIRED strict_${sm} SKIP_RETURN_CODE 77)
     set(ptx "${CMAKE_CURRENT_BINARY_DIR}/kernels_${sm}.ptx")
     add_test(NAME ptx_emit_${sm} COMMAND gpucc --ptx -arch=sm_${sm}
              "${CMAKE_CURRENT_SOURCE_DIR}/tests/ptx_kernels.cu" -o "${ptx}")
@@ -53,6 +63,10 @@ if(BUILD_TESTING)
   add_test(NAME ptx_invalid COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/ptx_invalid.cmake")
   if(WIN32)
+    add_test(NAME gpu_sequence COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
+             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/gpu_sequence.cmake")
+    add_test(NAME strict_host COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
+             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/fp_host.cmake")
     set(GPUCC_ZSTD_DIR "" CACHE PATH "Optional zstd-dec source tree")
     set(GPUCC_SQLITE_DIR "" CACHE PATH "Optional SQLite amalgamation directory")
     add_executable(coff_test tests/win64_coff.cu)

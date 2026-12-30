@@ -128,8 +128,20 @@ the remaining source, including attention templates and header kernels.
 The first build still compiles those large files. When only a selected
 body changes, unchanged host source and declarations keep their timestamps
 so Ninja can reuse the expensive objects. Header or signature changes
-can still require a full rebuild. Math intrinsics use approximate PTX
-operations. Validate model-specific tolerances before deployment.
+can still require a full rebuild. The bridge uses `--external-math` to
+call CUDA device functions for expf, __expf, logf and tanhf. NVCC supplies
+these functions and builds the independent reference from the original
+kernel bodies. Both entry checks compare the output bytes, including
+top-64 indices, half-precision probabilities and BF16 conversions.
+
+With both S2 and RMSNorm enabled, build `gpucc_strata_bitexact_check`.
+It compares the production launch bridges against NVCC using the same
+inputs and devices, with contraction and flush-to-zero disabled, and
+precise division and square root. The test compiles the original sources
+via separate includes to avoid inheriting Strata's per-file fast maths
+option for RMSNorm. This is a different reference from an unmodified
+fast-maths build. An explicit rsqrtf remains approximate. Passing these
+fixtures does not establish reproducibility for arbitrary model inputs.
 
 ## Boundaries
 
@@ -138,7 +150,7 @@ operations. Validate model-specific tolerances before deployment.
   It skips C++ and CUDA-only option expressions. Do not rely on custom
   per-source flags, global C flags or instrumentation being forwarded.
 - One invocation processes the ten decoder files together. A separate
-  batch per SM processes all selected CUDA files. A one-job Ninja pool
+  batch per SM processes S2 and RMSNorm in one `--next` invocation. A one-job Ninja pool
   limits concurrent gpucc processes. Changing one input rebuilds its
   batch. A gpucc failure fails the build.
 - To return to the ordinary toolchain, configure a clean build directory

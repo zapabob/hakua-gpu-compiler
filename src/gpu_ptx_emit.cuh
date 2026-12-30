@@ -28,6 +28,7 @@ struct Error { unsigned at; char why[96]; };
 struct Module {
     Function functions[MaxFunctions];
     unsigned count, kernels, sm;
+    bool externalMath, strict, contract;
     unsigned intrinsics[16], nintrinsics;
     unsigned entryStart[16], duplicateEntry, shuffleAdapters[16], nadapters;
     unsigned constants[MaxVars], scopeEnd[MaxVars], nconstants;
@@ -161,9 +162,6 @@ struct Cursor {
         f.begin = pos;
         f.end = ts.d_match[pos-1];
         if (f.end < pos || f.end >= end) { fail("unmatched function brace"); return; }
-        if (f.role==Kernel)
-            for (unsigned i=f.begin;i<f.end;++i)
-                if (ts.d_kind[i]==TK_EXTERN && word(i+1,"__shared__")) f.dynamic=true;
         pos = f.end + 1;
     }
 };
@@ -227,6 +225,8 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
     Cursor c{ts,&m->error,tu.tok_start,ts.total_tokens};
     unsigned scopes[16]={ts.total_tokens}, level=0;
     bool namespaceBody=false;
+    m->strict=entries.strict;
+    m->contract=entries.contract;
     if (entries.count) {
         if (m->nintrinsics>16 || m->nadapters>16) { c.fail("too many inline intrinsics"); return; }
         if (m->duplicateEntry) { c.fail("duplicate device entry definition"); return; }
@@ -237,6 +237,7 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
             if (!c.ok()) return;
         }
         m->count=m->kernels=entries.count;
+        m->externalMath=entries.externalMath;
         m->sm=sm;
         return;
     }
@@ -323,6 +324,40 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
     if (!m->kernels) c.fail("expected at least one __global__ definition");
 }
 
+// One block per potential function scans its body cooperatively. Only
+// small summaries cross PCIe. The full declaration tables stay on device.
+struct ModuleInfo { unsigned count, kernels, dynamic; Error error; };
+static __global__ void prepare_functions(TokenStreamSoA ts,Module* modules,Job* jobs,ModuleInfo* info) {
+    unsigned tu=blockIdx.y, fn=blockIdx.x;
+    Module& m=modules[tu];
+    if (!fn && !threadIdx.x) {
+        info[tu].count=m.count;
+        info[tu].kernels=m.kernels;
+        info[tu].error=m.error;
+    }
+    if (m.error.why[0] || fn>=m.count) return;
+    if (!threadIdx.x) {
+        unsigned index=fn;
+        for (unsigned j=0;j<tu;++j) index+=modules[j].count;
+        jobs[index]={tu,fn};
+    }
+    Function& f=m.functions[fn];
+    if (f.role!=Kernel) return;
+    Cursor c{ts,nullptr,f.begin,f.end};
+    bool dynamic=false;
+    for (unsigned i=f.begin+threadIdx.x;i<f.end;i+=blockDim.x) {
+        if (ts.d_kind[i]==TK_EXTERN && c.word(i+1,"__shared__")) {
+            dynamic=true;
+            break;
+        }
+    }
+    int found=__syncthreads_or(dynamic);
+    if (!threadIdx.x && found) {
+        f.dynamic=true;
+        atomicExch(&info[tu].dynamic,1u);
+    }
+}
+
 struct Value { Type type; unsigned reg; };
 struct Variable { Decl decl; unsigned reg; };
 
@@ -331,6 +366,7 @@ struct Emitter : Cursor {
     const Function* fn;
     char* text;
     unsigned used, nextReg, nvars, label, sharedBytes;
+    struct Product { unsigned reg, left, right, begin, end; } product;
     bool emitHost;
     Variable vars[MaxVars];
 
@@ -465,10 +501,20 @@ struct Emitter : Cursor {
             return {bf?BFloat:Half,r};
         }
         if (word(id,"expf") || word(id,"__expf") || word(id,"logf") || word(id,"tanhf")) {
+            if (module->strict) { fail("approximate math unavailable with --fp-strict"); return {}; }
             Value a=convert(expression(0,depth+1),Float);
             require(TK_RPAREN,"expected end of math argument");
             unsigned r=fresh();
-            if (word(id,"tanhf")) {
+            if (module->externalMath) {
+                // The bridge supplies the same toolkit functions as the
+                // original kernels. Each call owns its parameter scope.
+                write("{ .param .b32 arg, result;\n");
+                write("st.param.b32 [arg], "); reg(a.reg); finish();
+                write("call (result), gpucc_math_");
+                write(word(id,"tanhf")?"tanhf":word(id,"logf")?"logf":
+                      word(id,"__expf")?"fast_expf":"expf");
+                write(", (arg);\nld.param.b32 "); reg(r); write(", [result];\n}\n");
+            } else if (word(id,"tanhf")) {
                 // Hardware tanh has visible error after squaring a capped
                 // activation. Use exp(-2|x|) to avoid overflow at saturation.
                 unsigned t=fresh(), q=fresh();
@@ -490,11 +536,14 @@ struct Emitter : Cursor {
             }
             return {Float,r};
         }
-        if (word(id,"rsqrtf")) {
+        if (word(id,"sqrtf") || word(id,"rsqrtf")) {
+            if (module->strict && word(id,"rsqrtf")) {
+                fail("approximate rsqrtf unavailable with --fp-strict"); return {};
+            }
             Value arg=convert(expression(0,depth+1),Float);
-            require(TK_RPAREN,"expected end of rsqrtf");
+            require(TK_RPAREN,"expected end of square root");
             unsigned r=fresh();
-            write("rsqrt.approx.f32 "); reg(r); comma(arg.reg); finish();
+            write(word(id,"sqrtf")?"sqrt.rn.f32 ":"rsqrt.approx.f32 "); reg(r); comma(arg.reg); finish();
             return {Float,r};
         }
         if (word(id,"__half2float")) {
@@ -707,6 +756,7 @@ struct Emitter : Cursor {
         a=convert(a,t); b=convert(b,shift?UInt:t);
         unsigned r=fresh();
         bool compare=precedence(op)==3 || precedence(op)==4;
+        unsigned begin=used;
         if (compare) {
             write("setp.");
             write(op==TK_LT ? "lt" : op==TK_LE ? "le" : op==TK_GT ? "gt" :
@@ -714,12 +764,14 @@ struct Emitter : Cursor {
         } else {
             if (op==TK_PERCENT && t==Float) fail("floating point remainder is unsupported");
             write(op==TK_AMP?"and":op==TK_SHL?"shl":op==TK_SHR?"shr":
-                  op==TK_PLUS ? "add" : op==TK_MINUS ? "sub" :
+                  op==TK_PLUS ? (t==Float ? "add.rn" : "add") :
+                  op==TK_MINUS ? (t==Float ? "sub.rn" : "sub") :
                   op==TK_STAR ? (t==Float ? "mul.rn" : "mul.lo") :
                   op==TK_SLASH ? (t==Float ? "div.rn" : "div") : "rem");
         }
         write(op==TK_SHL || op==TK_AMP ? (wide(t)?".b64":".b32") : suffix(t));
         ch(' '); reg(r,compare?'p':bank(t)); comma(a.reg,a.type); comma(b.reg,b.type); finish();
+        if (op==TK_STAR && t==Float) product={r,a.reg,b.reg,begin,used};
         if (compare) {
             write("selp.u32 "); reg(r); write(", 1, 0, "); reg(r,'p'); finish();
         }
@@ -845,7 +897,16 @@ struct Emitter : Cursor {
         bool add=v->decl.space==Scalar && take(TK_ADD_ASSIGN);
         if (!add) require(TK_ASSIGN,"expected '='");
         Value a=expression(0,depth+1);
-        if (add) a=binary(TK_PLUS,{v->decl.type,v->reg},a);
+        // Match CUDA's default contraction for acc += x * y. Only the
+        // immediately preceding temporary may be folded. An intervening
+        // store, conversion or explicit intermediate retains its rounding.
+        if (add && module->contract && v->decl.type==Float && a.type==Float && product.end &&
+            product.reg==a.reg && product.end==used && ok()) {
+            used=product.begin;
+            write("fma.rn.f32 "); reg(a.reg); comma(product.left);
+            comma(product.right); comma(v->reg); finish();
+            product.end=0;
+        } else if (add) a=binary(TK_PLUS,{v->decl.type,v->reg},a);
         a=convert(a,v->decl.type==U8 || v->decl.type==U16?UInt:v->decl.type);
         if (v->decl.type>=Half && a.type!=v->decl.type) fail("expected matching half store");
         require(TK_SEMI,"expected ';' after assignment");

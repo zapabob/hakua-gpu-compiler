@@ -4543,8 +4543,10 @@ struct FuncCompilerT {
         bool     cur_is_imm = false;
         int64_t  cur_imm    = 0;
         uint32_t cur_imm_ir = 0;
+        uint32_t product_end = UINT32_MAX;
 
     fetch_operand:
+        product_end = UINT32_MAX;
         while (true) {
             uint32_t next_p = 0, tid_f = 0;
             int64_t  iv_f = 0;
@@ -4756,6 +4758,10 @@ struct FuncCompilerT {
             // Step 2A: Reduce pending binary ops with precedence >= prec (or all if prec < 3)
             while (sp > 0 && stk[sp - 1].kind == 0 && (prec < 3 || stk[sp - 1].prec >= prec)) {
                 const BinFrame& f = stk[--sp];
+                // A closing parenthesis emits no instructions, so the
+                // product can remain live across nested expression frames.
+                bool use_product = product_end==a.pos;
+                product_end=UINT32_MAX;
                 uint32_t rtid = ty_decay(*env, lhs.type_id);
                 bool lhs_in_imm = (f.flags & 2u) != 0;
                 bool lfloat     = (f.flags & 1u) != 0;
@@ -4785,7 +4791,19 @@ struct FuncCompilerT {
                     if (lfloat) { a.movsd_xm(XMM1, RSP, 0); a.add_ri64(RSP, 8); }
                     else a.pop(RCX);
                 }
+                // MSVC /fp:strict accumulates into the already rounded
+                // product. SSE operand order determines the surviving NaN
+                // when both the product and the addend are NaNs.
+                if (use_product && win64() && f.op==TK_PLUS && lfloat && f.u0==rtid) {
+                    if (env->types[rtid].kind==TY_F32) a.addss(XMM0,XMM1);
+                    else a.addsd(XMM0,XMM1);
+                    lhs={rtid,false,0,0};
+                    cur_is_imm=false;
+                    has_runtime_lhs=true;
+                    continue;
+                }
                 uint32_t res_tid = emit_binary_op_fast_ni(f.op, f.u0, rtid);
+                if (f.op==TK_STAR && (res_tid==TID_F32 || res_tid==TID_F64)) product_end=a.pos;
                 lhs = {res_tid, false, 0, 0};
                 cur_is_imm = false;
                 has_runtime_lhs = true;

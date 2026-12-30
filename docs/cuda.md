@@ -113,3 +113,27 @@ loaded function. This setting persists, while each launch reserves only its requ
 bytes. Oversized requests fail without launching. Plain PTX users must configure
 the attribute in their own driver code. See [the integration test](../tests/ptx_driver.cpp)
 for context setup and result checks.
+
+## Floating-point verification
+
+Use `--fp-strict` for the supported CUDA binary32 operations. The emitter
+uses explicit round-to-nearest-even addition, subtraction, multiplication,
+division and square root, without FTZ. It keeps a multiply followed by an
+addition separate. Use `fmaf` to request one rounding. The optional
+`--fp-contract=fast` contracts a direct product in a compound addition and
+conflicts with strict mode. Approximate rsqrtf, expf, __expf, logf and tanhf
+are rejected in strict mode. The separate `--external-math` integration
+needs a CUDA device library and is incompatible with strict mode.
+
+Run `ctest --test-dir build-win -R strict_ -V`. On each available GPU the
+test compares 65,536 binary32 input triples across seven operations against
+NVCC with `--fmad=false --ftz=false --prec-div=true --prec-sqrt=true`.
+Win64 tests compare five arithmetic expressions from GPU-compiled C and
+C++ with MSVC `/fp:strict` for binary32 and binary64. Tests include
+signed zeros, subnormals, infinities and NaNs and compare the actual bits.
+
+These checks cover execution results for those inputs. They do not promise
+identical object files, correctly rounded transcendental functions, every
+NaN payload on every architecture, floating-point exception flags, or
+runtime changes to rounding direction. The CUDA subset does not offer
+general binary64 arithmetic.
