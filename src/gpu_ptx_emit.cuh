@@ -247,6 +247,7 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
         return;
     }
     unsigned templateParam=0;
+    bool boolTemplate=false;
     m->sm=sm;
     while (c.ok() && c.kind()!=TK_EOF) {
         if (c.take(TK_SEMI)) { namespaceBody=false; continue; }
@@ -284,7 +285,8 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
                 }
             } else if (c.match("template")) {
                 c.require(TK_LT,"expected '<' after template");
-                c.require(TK_INT_KW,"expected one int kernel template parameter");
+                boolTemplate=c.match("bool");
+                if (!boolTemplate) c.require(TK_INT_KW,"expected one int or bool kernel template parameter");
                 templateParam=c.identifier();
                 c.require(TK_GT,"expected '>' after kernel template parameter");
                 if (!c.word(c.pos,"__global__")) c.fail("only kernel templates are supported");
@@ -311,11 +313,13 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
         unsigned first=m->count;
         for (unsigned i=c.pos;i+1<c.end;++i) {
             if (ts.d_kind[i]!=TK_IDENT || !c.same(i,f.name) || ts.d_kind[i+1]!=TK_LT) continue;
-            if (i+5>=c.end || ts.d_kind[i+2]!=TK_INT || ts.d_val[i+2]>INT32_MAX ||
+            bool valid=i+5<c.end && (boolTemplate ? (c.word(i+2,"true") || c.word(i+2,"false"))
+                                                   : ts.d_kind[i+2]==TK_INT && ts.d_val[i+2]<=INT32_MAX);
+            if (!valid ||
                 ts.d_kind[i+3]!=TK_GT || ts.d_kind[i+4]!=TK_SHL || ts.d_kind[i+5]!=TK_LT) {
-                c.pos=i; c.fail("expected literal int kernel specialization followed by launch"); return;
+                c.pos=i; c.fail(boolTemplate?"expected literal bool kernel specialization followed by launch":"expected literal int kernel specialization followed by launch"); return;
             }
-            unsigned arg=unsigned(ts.d_val[i+2]);
+            unsigned arg=boolTemplate?unsigned(c.word(i+2,"true")):unsigned(ts.d_val[i+2]);
             bool seen=false;
             for (unsigned j=first;j<m->count;++j) seen|=m->functions[j].templateArg==arg;
             if (seen) continue;
@@ -751,6 +755,14 @@ struct Emitter : Cursor {
             return {a.type,r};
         }
         if (kind()==TK_FLOAT || kind()==TK_INT) return literal();
+        if (fn->role!=Launcher && (kind()==TK_INT_KW || kind()==TK_UNSIGNED ||
+                                   kind()==TK_FLOAT_KW || kind()==TK_DOUBLE)) {
+            Type target=type();
+            require(TK_LPAREN,"expected '(' in scalar conversion");
+            Value a=convert(expression(0,depth+1),target);
+            require(TK_RPAREN,"expected ')' in scalar conversion");
+            return a;
+        }
         unsigned id=identifier();
         if (!ok()) return {};
         if (fn->role==Launcher && take(TK_DOT)) {
@@ -1016,6 +1028,13 @@ struct Emitter : Cursor {
             move(r,a);
         }
         bind({id,t,pointer?Global:shared?Shared:Scalar,readonly},r);
+        while (ok() && !pointer && !shared && take(TK_COMMA)) {
+            id=identifier();
+            require(TK_ASSIGN,"scalar declaration requires initialization");
+            r=fresh();
+            move(r,convert(expression(0,depth+1),t));
+            bind({id,t,Scalar,readonly},r);
+        }
         require(TK_SEMI,"expected ';' after declaration");
     }
     __device__ void assignment(unsigned depth) {
@@ -1150,6 +1169,22 @@ struct Emitter : Cursor {
         nvars=saved;
     }
 
+    __device__ void discard_branch() {
+        if (kind()==TK_LBRACE) {
+            unsigned close=ts.d_match[pos];
+            if (close<=pos || close>=end) fail("invalid discarded block");
+            else pos=close+1;
+            return;
+        }
+        // Require braces around nested control flow to avoid consuming a dangling else.
+        while (ok() && pos<end) {
+            if (take(TK_SEMI)) return;
+            if (kind()==TK_IF || kind()==TK_FOR || kind()==TK_ELSE ||
+                kind()==TK_LBRACE || kind()==TK_RBRACE) break;
+            ++pos;
+        }
+        fail("expected simple statement or block in discarded branch");
+    }
     __device__ __noinline__ void statement(unsigned depth) {
         if (depth>8) fail("block nesting exceeds 8");
         if (!ok()) return;
@@ -1182,6 +1217,23 @@ struct Emitter : Cursor {
         } else if (take(TK_FOR)) {
             for_loop(depth);
         } else if (take(TK_IF)) {
+            if (match("constexpr")) {
+                require(TK_LPAREN,"expected '(' after if constexpr");
+                unsigned param=identifier();
+                if (!ok() || !fn->templateParam || !same(param,fn->templateParam)) {
+                    fail("expected kernel template parameter in if constexpr");
+                    return;
+                }
+                require(TK_RPAREN,"expected ')' after template parameter");
+                unsigned saved=nvars;
+                if (fn->templateArg) statement(depth+1); else discard_branch();
+                nvars=saved;
+                if (ok() && take(TK_ELSE)) {
+                    if (fn->templateArg) discard_branch(); else statement(depth+1);
+                    nvars=saved;
+                }
+                return;
+            }
             require(TK_LPAREN,"expected '('");
             unsigned l=label++, saved=nvars;
             branch_if_zero(l);

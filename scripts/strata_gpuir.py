@@ -26,8 +26,11 @@ def check_inputs(terminal, run, sm):
     arch = run / f"sm_{sm}"
     log = (arch / "build.log").read_text(encoding="utf-8")
     tests = (arch / "test.log").read_text(encoding="utf-8")
-    if not (f"sm_{sm}" in log and "GPUIR CUDA selected=scalar_bytes" in log
-            and re.search(r"GPUIR CUDA leaves=[1-9]", log)
+    # A development run can share the stable prefix and add more functions.
+    selected = re.findall(r"^GPUIR CUDA selected=(.*)$", log, re.M)
+    leaves = re.findall(r"^GPUIR CUDA leaves=(.*)$", log, re.M)
+    if not (selected == ["scalar_bytes"] and leaves == ["1"]
+            and re.search(rf"^GPUIR CUDA device=.*\bsm_{sm}$", log, re.M)
             and re.search(r"test result: ok\. [1-9]\d* passed; 0 failed;", tests)):
         raise ValueError(f"missing successful GPUIR build or tests for sm_{sm}")
     return arch / "release" / EXE

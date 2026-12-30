@@ -56,6 +56,20 @@ class StagingTests(unittest.TestCase):
                 path.write_bytes(old)
                 self.assertFalse(self.manifest.exists())
 
+    def test_reject_experimental_selection(self):
+        log = self.arch / "build.log"
+        stable = log.read_text()
+        for line in ("scalar_bytes,geometry", "scalar_bytes_v2",
+                     "scalar_bytes\nGPUIR CUDA selected=geometry"):
+            with self.subTest(selection=line):
+                log.write_text(stable.replace("scalar_bytes", line))
+                with self.assertRaisesRegex(ValueError, "missing successful"):
+                    self.stage()
+        log.write_text(stable.replace("leaves=1", "leaves=2"))
+        with self.assertRaisesRegex(ValueError, "missing successful"):
+            self.stage()
+        self.assertFalse(self.manifest.exists())
+
     @mock.patch.object(tool, "verify")
     def test_last_good_activation(self, verify):
         self.stage()

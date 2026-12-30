@@ -79,6 +79,13 @@ The launch is used to select the specialization only. Signed nonnegative
 not implement type parameters, arbitrary constant expressions or device
 helper templates.
 
+With `--device-only`, a single `bool` parameter accepts literal launches
+such as `k<true><<<...>>>(...)` and `k<false><<<...>>>(...)`. The GPU emits
+`k$1` and `k$0` respectively. An `if constexpr (B)` condition must name the
+template parameter directly. Use braces around nested control flow.
+Device expressions accept functional casts to `int`, `unsigned`, `float`
+and `double` and local declarations such as `const int i=int(x), j=i+1;`.
+
 ## Generated Driver API launches
 
 ```powershell

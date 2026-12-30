@@ -207,3 +207,21 @@ foreach(arg IN ITEMS "const float* p" "double* p" "float p")
 endforeach()
 file(WRITE "${input}" "__device__ __forceinline__ int f(int i){return hidden;} __global__ void k(int* out){int hidden=1;out[0]=f(0);}")
 reject("${input}" "unknown variable")
+
+set(bool_kernel [=[
+template<bool B> __global__ void choose(float* x) {
+  const int i=int(threadIdx.x), j=i+1;
+  if constexpr (B) { x[i]=__fmaf_rn(x[i],x[j],1.0f); }
+  else x[i]=x[j]+1.0f;
+}
+]=])
+file(WRITE "${input}" "${bool_kernel} void host(){choose<v><<<1,1>>>(x);}")
+reject("${input}" "expected literal bool" --device-only)
+file(WRITE "${input}" "${bool_kernel} void host(){choose<true><<<1,1>>>(x);choose<false><<<1,1>>>(x);}")
+execute_process(COMMAND "${compiler}" --device-only "${input}" -o "${ptx}" RESULT_VARIABLE rc TIMEOUT 60)
+file(READ "${ptx}" result)
+string(REGEX MATCHALL "[.]entry choose[$][01]" entries "${result}")
+string(REGEX MATCHALL "fma[.]rn[.]f32" fmas "${result}")
+if(NOT rc EQUAL 0 OR NOT entries STREQUAL ".entry choose$1;.entry choose$0" OR NOT fmas STREQUAL "fma.rn.f32")
+  message(FATAL_ERROR "incorrect bool specialisation or discarded branch")
+endif()

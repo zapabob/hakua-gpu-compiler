@@ -178,6 +178,18 @@ toolkit `expf`, `log1pf` and `rsqrtf` functions. These calls require
 `--external-math`. This check does not imply equivalence to the upstream
 `--use_fast_math` build or correctly rounded transcendental functions.
 
+## GR post-processing
+
+Set `-DGPUCC_STRATA_GR=ON` in the unified build. GPUCC reads
+`native_gr_postops.cu` and emits five entries covering SiLU, both
+`pre_gated` specialisations, contiguous post-processing and strided
+post-processing. NVCC builds the original host launchers and packages the
+inline PTX. Run `cmake --build <build> --target gpucc_gr_check -j1` to
+compare the public API with the original NVCC kernels on each visible GPU.
+The comparison uses explicit rounding and precise division. It covers
+padding and in-place output and checks that the fixture distinguishes the
+two accumulation modes. It does not test an entire inference run.
+
 ## Build with GPUIR as well as GPUCC
 
 For a new unified build, use the combined hook below with the engine
@@ -203,6 +215,8 @@ $env:STRATA_NATIVE_HELPER_DIR = $helper.directory
 ```
 
 The helper can be built separately with target `gpuir_strata_helper`.
+The stable integration requires exactly one selected function (`scalar_bytes`)
+and one generated leaf. Experimental multi-function runs are rejected.
 For an existing trusted GPUIR test run, pass `-DGPUIR_RUN=<run-directory>`
 instead of the root and scratch options. The run must contain the source,
 probe, architecture logs and tested executable. To stage it alongside

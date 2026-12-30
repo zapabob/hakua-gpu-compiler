@@ -7,6 +7,12 @@ from pathlib import Path
 
 # CUDA inline PTX constraints in source parameter order.
 GROUPS = {
+    "gr": {
+        "down_silu": "lrf",
+        "pre_gated": "lllrrf",
+        "post": "llllrrf",
+        "post_multi": "llllrrflll",
+    },
     "gdn": {
         "conv_silu": "lllllr",
         "gate_softplus": "llllr",
@@ -38,7 +44,7 @@ def unique(pattern: str, source: str) -> re.Match[str]:
 
 def inline(name: str, abi: str, params: str, module: str) -> str:
     """Bind gpucc PTX input registers to nvcc inline assembly operands."""
-    pattern = rf"^\.visible \.entry {name}\((.*)\)\n(?:\.maxntid .*\n)?"
+    pattern = rf"^\.visible \.entry {re.escape(name)}\((.*)\)\n(?:\.maxntid .*\n)?"
     entry = unique(pattern + r"\{\n([\s\S]*?)\n\}\n(?=\n|\Z)", module)
     body = entry[2].removesuffix("ret;").replace("%", "%%")
     # An early return exits only this wrapper. Branch within the scoped
@@ -53,7 +59,7 @@ def inline(name: str, abi: str, params: str, module: str) -> str:
         label = re.search(r"\b(\w+)$", arg)
         if not label:
             raise ValueError(arg)
-        kind = "l" if "*" in arg else {"float": "f", "int": "r"}[arg.split()[0]]
+        kind = "l" if "*" in arg or arg.startswith("long long ") else {"float": "f", "int": "r"}[arg.split()[0]]
         ty, reg, bits = ("u64", "d", 64) if code == "l" else ("b32", "r", 32)
         if kind != code or param.strip() != f".param .{ty} arg{i}":
             raise ValueError(f"ABI changed for {name} argument {arg}")
@@ -93,6 +99,8 @@ def main() -> None:
     defs = {}
     for name in group:
         signature = r"^__global__\s+void\s+(?:__launch_bounds__\(\d+\)\s+)?"
+        if name == "pre_gated":
+            signature = r"^template<bool Fused>\s+" + signature[1:]
         match = unique(signature + name + r"\(([^()]*)\)\s*\{", source)
         end = source.index("\n}", match.end()) + 2
         definition = source[match.start() : end]
@@ -105,7 +113,7 @@ def main() -> None:
     sm = 120 if args.group == "ncx" else 86
     # GDN helpers share pointers and constants across kernel definitions.
     # Compile the original device module as a whole to retain their scope.
-    selection = (["--device-only"] if args.group == "gdn" else
+    selection = (["--device-only"] if args.group in ("gdn", "gr") else
                  [f"--device-entry={name}" for name in group])
     subprocess.run(
         [args.compiler, "--external-math", f"-arch=sm_{sm}"]
@@ -117,11 +125,12 @@ def main() -> None:
     )
     module = ptx.read_text(encoding="utf8")
     originals = []
-    if args.group == "gdn":
-        start = unique(r"^constexpr int S = [0-9]+;", source).start()
-        stop = defs["conv_silu"][0].start()
+    if args.group in ("gdn", "gr"):
+        constant, first = ("S", "conv_silu") if args.group == "gdn" else ("THREADS", "down_silu")
+        start = unique(rf"^constexpr int {constant} = [0-9]+;", source).start()
+        stop = defs[first][0].start()
         if not start < stop or "__global__" in source[start:stop]:
-            raise ValueError("unexpected GDN helper layout")
+            raise ValueError("unexpected device helper layout")
         originals.append(source[start:stop])
     kernels = []
     declarations = []
@@ -129,17 +138,27 @@ def main() -> None:
         defs.items(), key=lambda item: item[1][1], reverse=True
     ):
         originals.append(source[match.start() : end])
-        body = inline(name, group[name], match[1], module)
-        kernels.append(match[0] + body + "}")
-        declarations.append("extern " + match[0][:-1].rstrip() + ";")
+        if name == "pre_gated":
+            declarations.append(match[0][:-1].rstrip() + ";")
+            for index, literal in enumerate(("false", "true")):
+                spec = match[0].replace("template<bool Fused>", "template<>")
+                spec = spec.replace("pre_gated(", f"pre_gated<{literal}>(")
+                declarations.append(spec[:-1].rstrip() + ";")
+                body = inline(f"{name}${index}", group[name], match[1], module)
+                kernels.append(spec + body + "}")
+        else:
+            body = inline(name, group[name], match[1], module)
+            kernels.append(match[0] + body + "}")
+            declarations.append("extern " + match[0][:-1].rstrip() + ";")
         # NCX defines these in an anonymous namespace. Import only the
         # selected names into it and leave all existing launches intact.
         alias = f"using ::gpucc_{args.group}::{name};"
         source = source[: match.start()] + alias + source[end :]
-    if args.group == "gdn":
+    if args.group in ("gdn", "gr"):
         # Only host launchers and the width constant remain in this TU.
         # Leave the original helper definitions in the NVCC test oracle.
-        for name in ("warp_sum", "norm_sum", "sigmoid"):
+        names = ("warp_sum", "norm_sum", "sigmoid") if args.group == "gdn" else ("sigmoid", "scale_zero_bias")
+        for name in names:
             helper = unique(
                 rf"^__device__ __forceinline__ float {name}\([^()]*\)\s*\{{[^{{}}]*\}}",
                 source,
@@ -165,13 +184,13 @@ def main() -> None:
             f'{{ return {intrinsic}(x); }}\n'
         )
     compiled = include + "".join(helpers) + ns + "\n".join(kernels) + "\n}\n"
-    if args.group == "gdn":
-        compiled = compiled.replace("gpucc_math_", "gpucc_gdn_math_")
+    if args.group in ("gdn", "gr"):
+        compiled = compiled.replace("gpucc_math_", f"gpucc_{args.group}_math_")
     update(args.output.with_suffix(".kernels.cu"), compiled)
     # Test-only NVCC reference. Preserve the exact original kernel bodies.
     update(args.output.with_suffix(".reference.cuh"), "\n".join(originals) + "\n")
     anchor = {"hy4": "using namespace hy4;", "ncx": "namespace ncx::sm120 {",
-              "gdn": "namespace strata::kernels {"}[args.group]
+              "gr": "namespace strata::kernels {", "gdn": "namespace strata::kernels {"}[args.group]
     start = unique("^" + re.escape(anchor) + "$", source).start()
     source = source[:start] + include + source[start:]
     update(args.output, source)
