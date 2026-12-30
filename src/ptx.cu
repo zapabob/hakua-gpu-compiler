@@ -72,13 +72,17 @@ inline CUresult dispatch(CUfunction kernel, Shape grid, Shape block, long long b
 }
 }
 
-bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, int sm, bool emitHost, bool deviceOnly, CompiledObjResult& output, CompileProfile& profile) {
+bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, int sm, bool emitHost, bool deviceOnly, const PtxEntries& entries, CompiledObjResult& output, CompileProfile& profile) {
     using namespace gpucc_ptx;
     using Clock = std::chrono::steady_clock;
     auto start=Clock::now();
     Buffer<Module> module(count);
     CUDA_CHECK(cudaMemset(module.data,0,sizeof(Module)*count));
-    index_functions<<<count,1>>>(ts,tus,module.data,deviceOnly);
+    if (entries.count) {
+        locate_entries<<<dim3(128,count),128>>>(ts,tus,module.data,entries);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    index_functions<<<count,1>>>(ts,tus,module.data,deviceOnly,entries,sm);
     CUDA_CHECK(cudaGetLastError());
     std::vector<Module> modules(count);
     CUDA_CHECK(cudaMemcpy(modules.data(),module.data,sizeof(Module)*count,cudaMemcpyDeviceToHost));

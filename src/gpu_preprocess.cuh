@@ -12098,10 +12098,10 @@ inline void run_gpu_preprocessor(
     const uint32_t once_words        = C.tmpl_once_words;
     const uint32_t max_chunks_per_tu = (num_tus <= 16u) ? 65536u : (linux_hdrs ? 16384u : 8192u);
     const uint32_t sm_cnt            = (uint32_t)gpu_dev_info().sm_count;
-    const uint32_t max_w2            = sm_cnt * 2u;
+    const uint32_t max_skeleton_workers = sm_cnt * 4u;
     const uint32_t max_w16           = sm_cnt * 16u;
-    const uint32_t max_exp_w         = (gpu_dev_info().vram_bytes >= (20ULL << 30)) ? max_w16 : ((sm_cnt * 8u < 512u) ? (sm_cnt * 8u) : 512u);
-    const uint32_t skel_workers      = (num_tus < max_w2) ? num_tus : max_w2;
+    const uint32_t max_exp_w         = (gpu_dev_info().vram_bytes >= (9ULL << 30)) ? max_w16 : ((sm_cnt * 8u < 512u) ? (sm_cnt * 8u) : 512u);
+    const uint32_t skel_workers      = (num_tus < max_skeleton_workers) ? num_tus : max_skeleton_workers;
     const uint32_t skel_scratch_sz   = 98304u;
 
     uint16_t*   d_all_hash   = C.all_hash.ensure<uint16_t>((size_t)num_tus * hash_cap_per_tu);
@@ -12213,7 +12213,7 @@ inline void run_gpu_preprocessor(
         k_pp_clone_template<<<h_num_fb, 256>>>(
             (const PpTuState*)C.tmpl_state.ptr, d_pch_st, d_pch_st ? d_tu_pch_id : nullptr,
             d_states, h_num_fb, once_words, d_fb_tus);
-        uint32_t fb_workers = (h_num_fb < max_w2) ? h_num_fb : max_w2;
+        uint32_t fb_workers = (h_num_fb < max_skeleton_workers) ? h_num_fb : max_skeleton_workers;
         k_pp_skeleton<<<fb_workers, 32>>>(
             vfs, sh, d_tus, h_num_fb, d_cnts + 17, d_states, d_skel_scr, skel_scratch_sz,
             (const VfsDirEntry*)C.dirs.ptr, C.total_dirs, (const uint32_t*)C.fdir_s.ptr,
@@ -12314,7 +12314,7 @@ inline void run_gpu_preprocessor(
     // Pass 2: 2-Phase Expansion!
     //   2a: 20,480-thread fast-path & 2-way d_dir_cache resolver (16KB SMEM Bloom, 0 recursion!)
     //   2b: Zero-divergence <<<min(misses, 640), 1>>> persistent expander (16 warps/SM, 64KB scratch/warp!)
-    uint32_t max_wb  = sm_cnt * 6u;
+    uint32_t max_wb  = sm_cnt * 12u;
     uint32_t wblocks = (num_tiles < max_wb) ? num_tiles : max_wb;
     if (wblocks < 1) wblocks = 1;
     uint32_t* d_miss_cids = C.miss_cids.ensure<uint32_t>(total_chunks + 1);

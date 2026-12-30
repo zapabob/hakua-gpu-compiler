@@ -6,7 +6,7 @@
 namespace gpucc_ptx {
 constexpr unsigned MaxFunctions = 64, MaxArgs = 16, MaxVars = 64;
 constexpr unsigned SliceBytes = 65536, MaxRegisters = 512;
-enum Type : unsigned char { Void, Int, UInt, Float, Stream, Dim, I64, U64, U8, U16 };
+enum Type : unsigned char { Void, Int, UInt, Float, Stream, Dim, I64, U64, U8, U16, Half, BFloat };
 __device__ inline bool wide(Type t) { return t==I64 || t==U64; }
 enum Space : unsigned char { Scalar, Global, Shared };
 enum Role : unsigned char { Kernel, Helper, Launcher };
@@ -18,7 +18,7 @@ struct Decl {
     bool readonly;
 };
 struct Function {
-    unsigned name, begin, end, argc, templateParam, templateArg;
+    unsigned name, begin, end, argc, templateParam, templateArg, threads;
     Role role;
     Type result;
     bool dynamic;
@@ -27,7 +27,9 @@ struct Function {
 struct Error { unsigned at; char why[96]; };
 struct Module {
     Function functions[MaxFunctions];
-    unsigned count, kernels;
+    unsigned count, kernels, sm;
+    unsigned intrinsics[16], nintrinsics;
+    unsigned entryStart[16], duplicateEntry, shuffleAdapters[16], nadapters;
     unsigned constants[MaxVars], scopeEnd[MaxVars], nconstants;
     Error error;
 };
@@ -90,6 +92,9 @@ struct Cursor {
             return U64;
         }
         if (match("size_t")) return U64;
+        if (match("int32_t")) return Int;
+        if (match("__half")) return Half;
+        if (match("__nv_bfloat16")) return BFloat;
         if (match("int64_t")) return I64;
         if (match("uint8_t")) return U8;
         if (match("uint16_t")) return U16;
@@ -125,6 +130,12 @@ struct Cursor {
         if (f.result>=I64) fail("unsupported device return width");
         if ((f.role == Helper) == (f.result == Void))
             fail("kernels and host wrappers return void, device helpers return a scalar");
+        if (match("__launch_bounds__")) {
+            require(TK_LPAREN,"expected launch bounds");
+            if (kind()!=TK_INT || !ts.d_val[pos] || ts.d_val[pos]>1024) { fail("invalid thread bound"); return; }
+            f.threads=unsigned(ts.d_val[pos++]);
+            require(TK_RPAREN,"expected a single thread bound");
+        }
         f.name = identifier();
         require(TK_LPAREN,"expected parameter list");
         if (take(TK_VOID)) require(TK_RPAREN,"expected ')' after void");
@@ -157,14 +168,80 @@ struct Cursor {
     }
 };
 
-static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Module* m, bool deviceOnly) {
+// Full host headers can contain hundreds of thousands of tokens. Scan
+// them in parallel, then parse only selected signatures in CLI order.
+static __global__ void locate_entries(TokenStreamSoA ts, const TuDesc* tus, Module* m, PtxEntries entries) {
+    m+=blockIdx.y;
+    const auto& tu=tus[blockIdx.y];
+    ts.total_tokens=tu.tok_start+tu.tok_count;
+    Cursor c{ts,&m->error,tu.tok_start,ts.total_tokens};
+    for (unsigned offset=blockIdx.x*blockDim.x+threadIdx.x; offset<tu.tok_count;
+         offset+=gridDim.x*blockDim.x) {
+        unsigned i=tu.tok_start+offset;
+        if (ts.d_len[i]!=10) continue; // __device__ and __global__
+        if (c.word(i,"__device__") && i+16<c.end) {
+            unsigned j=i+1;
+            if (c.word(j,"__forceinline__") || c.word(j,"inline")) ++j;
+            // Recognize only a direct, full-mask shuffle adapter with
+            // value, offset and an optional width defaulting to 32.
+            if (j+27<c.end && c.word(j,"T") && c.word(j+2,"(") &&
+                c.word(j+3,"T") && c.word(j+5,",") && c.word(j+6,"int") &&
+                c.word(j+8,",") && c.word(j+9,"int") && c.word(j+11,"=") &&
+                c.word(j+12,"32") && c.word(j+13,")") && c.word(j+14,"{") &&
+                c.word(j+15,"return") && c.word(j+16,"__shfl_xor_sync") &&
+                c.word(j+17,"(") && ts.d_kind[j+18]==TK_INT && ts.d_val[j+18]==0xffffffffu &&
+                c.word(j+19,",") && c.same(j+20,j+4) && c.word(j+21,",") &&
+                c.same(j+22,j+7) && c.word(j+23,",") && c.same(j+24,j+10) &&
+                c.word(j+25,")") && c.word(j+26,";") && c.word(j+27,"}")) {
+                unsigned slot=atomicAdd(&m->nadapters,1u);
+                if (slot<16) m->shuffleAdapters[slot]=j+1;
+            }
+            if (c.word(j,"void") && c.word(j+2,"(") && c.word(j+3,")") &&
+                c.word(j+4,"{") && c.word(j+5,"asm") && c.word(j+6,"volatile") &&
+                c.word(j+7,"(") && (c.word(j+8,"\"griddepcontrol.wait;\"") ||
+                c.word(j+8,"\"griddepcontrol.launch_dependents;\"")) &&
+                c.word(j+9,":") && c.word(j+10,":") && c.word(j+11,":") &&
+                c.word(j+12,"\"memory\"") && c.word(j+13,")") && c.word(j+14,";") && c.word(j+15,"}")) {
+                unsigned slot=atomicAdd(&m->nintrinsics,1u);
+                if (slot<16) m->intrinsics[slot]=j+1;
+            }
+        }
+        if (!c.word(i,"__global__") || !c.word(i+1,"void")) continue;
+        unsigned id=i+2;
+        if (c.word(id,"__launch_bounds__") && c.word(id+1,"(")) {
+            id+=2;
+            while (id<c.end && !c.word(id,")")) ++id;
+            ++id;
+        }
+        for (unsigned j=0;j<entries.count;++j) {
+            if (!c.word(id,entries.names[j])) continue;
+            if (atomicCAS(&m->entryStart[j],0u,i+1)!=0) atomicExch(&m->duplicateEntry,1u);
+        }
+    }
+}
+
+static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Module* m, bool deviceOnly, PtxEntries entries, int sm) {
     m+=blockIdx.x;
     const auto& tu=tus[blockIdx.x];
     ts.total_tokens=tu.tok_start+tu.tok_count;
     Cursor c{ts,&m->error,tu.tok_start,ts.total_tokens};
     unsigned scopes[16]={ts.total_tokens}, level=0;
     bool namespaceBody=false;
+    if (entries.count) {
+        if (m->nintrinsics>16 || m->nadapters>16) { c.fail("too many inline intrinsics"); return; }
+        if (m->duplicateEntry) { c.fail("duplicate device entry definition"); return; }
+        for (unsigned j=0;j<entries.count;++j) {
+            if (!m->entryStart[j]) { c.fail("requested device entry not found"); return; }
+            c.pos=m->entryStart[j]-1;
+            c.signature(m->functions[j]);
+            if (!c.ok()) return;
+        }
+        m->count=m->kernels=entries.count;
+        m->sm=sm;
+        return;
+    }
     unsigned templateParam=0;
+    m->sm=sm;
     while (c.ok() && c.kind()!=TK_EOF) {
         if (c.take(TK_SEMI)) { namespaceBody=false; continue; }
         // Device extraction intentionally flattens namespaces. Retain only
@@ -308,6 +385,10 @@ struct Emitter : Cursor {
         return nullptr;
     }
     __device__ Value convert(Value a, Type target) {
+        if (a.type==Half || a.type==BFloat) {
+            if (a.type!=target) fail("explicit half conversion required");
+            return a;
+        }
         if (a.type==target || (a.type!=Float && target!=Float && wide(a.type)==wide(target))) return {target,a.reg};
         unsigned r=fresh();
         write(target==Float ? "cvt.rn" : a.type==Float ? "cvt.rzi" : "cvt");
@@ -361,11 +442,54 @@ struct Emitter : Cursor {
         unsigned r=fresh();
         write(wide(index.type)?"mul.lo":"mul.wide"); write(suffix(index.type)); ch(' ');
         reg(r,'d'); comma(index.reg,index.type);
-        write(", "); number(v.decl.type==U8?1:v.decl.type==U16?2:4); finish();
+        write(", "); number(v.decl.type==U8?1:v.decl.type>=U16?2:4); finish();
         write("add.u64 "); reg(r,'d'); write(", "); reg(r,'d'); write(", "); reg(v.reg,'d'); finish();
         return r;
     }
     __device__ Value call(unsigned id, unsigned depth) {
+        if (word(id,"__bfloat162float")) {
+            Value bits=expression(0,depth+1);
+            require(TK_RPAREN,"expected end of bfloat conversion");
+            if (bits.type!=BFloat) fail("expected bfloat16");
+            unsigned r=fresh();
+            write("shl.b32 "); reg(r); comma(bits.reg); write(", 16;\n");
+            return {Float,r};
+        }
+        if (word(id,"__float2half") || word(id,"__float2half_rn") || word(id,"__float2bfloat16_rn")) {
+            Value a=convert(expression(0,depth+1),Float);
+            require(TK_RPAREN,"expected end of half conversion");
+            bool bf=word(id,"__float2bfloat16_rn");
+            write(bf?"cvt.rn.bf16.f32 %h0":"cvt.rn.f16.f32 %h0"); comma(a.reg); finish();
+            unsigned r=fresh();
+            write("cvt.u32.u16 "); reg(r); write(", %h0;\n");
+            return {bf?BFloat:Half,r};
+        }
+        if (word(id,"expf") || word(id,"__expf") || word(id,"logf") || word(id,"tanhf")) {
+            Value a=convert(expression(0,depth+1),Float);
+            require(TK_RPAREN,"expected end of math argument");
+            unsigned r=fresh();
+            if (word(id,"tanhf")) {
+                // Hardware tanh has visible error after squaring a capped
+                // activation. Use exp(-2|x|) to avoid overflow at saturation.
+                unsigned t=fresh(), q=fresh();
+                write("abs.f32 "); reg(t); comma(a.reg); finish();
+                write("setp.lt.f32 %p"); number(q); comma(t); write(", 0f39800000;\n");
+                write("mul.rn.f32 "); reg(t); comma(t); write(", 0fc038aa3b;\n");
+                write("ex2.approx.f32 "); reg(t); comma(t); finish();
+                write("sub.rn.f32 "); reg(r); write(", 0f3f800000"); comma(t); finish();
+                write("add.rn.f32 "); reg(t); comma(t); write(", 0f3f800000;\n");
+                write("div.rn.f32 "); reg(r); comma(r); comma(t); finish();
+                write("copysign.f32 "); reg(r); comma(a.reg); comma(r); finish();
+                write("selp.f32 "); reg(r); comma(a.reg); comma(r); write(", %p"); number(q); finish();
+            } else if (word(id,"logf")) {
+                write("lg2.approx.f32 "); reg(r); comma(a.reg); finish();
+                write("mul.rn.f32 "); reg(r); comma(r); write(", 0f3f317218;\n");
+            } else {
+                write("mul.rn.f32 "); reg(r); comma(a.reg); write(", 0f3fb8aa3b;\n");
+                write("ex2.approx.f32 "); reg(r); comma(r); finish();
+            }
+            return {Float,r};
+        }
         if (word(id,"rsqrtf")) {
             Value arg=convert(expression(0,depth+1),Float);
             require(TK_RPAREN,"expected end of rsqrtf");
@@ -401,9 +525,21 @@ struct Emitter : Cursor {
             reg(r); comma(a.reg); comma(b.reg); if (fused) comma(c.reg); finish();
             return {Float,r};
         }
-        if (word(id,"__shfl_xor_sync")) {
-            Value mask=expression(0,depth+1);
-            require(TK_COMMA,"expected shuffle value");
+        bool fullMask=word(id,"__shfl_xor");
+        for (unsigned j=0;j<module->nadapters;++j) {
+            if (!same(id,module->shuffleAdapters[j])) continue;
+            if (fullMask) { fail("ambiguous shuffle adapter"); return {}; }
+            fullMask=true;
+        }
+        if (word(id,"__shfl_xor_sync") || fullMask) {
+            Value mask{};
+            if (fullMask) {
+                mask={UInt,fresh()};
+                write("mov.u32 "); reg(mask.reg); write(", 0xffffffff;\n");
+            } else {
+                mask=expression(0,depth+1);
+                require(TK_COMMA,"expected shuffle value");
+            }
             Value value=expression(0,depth+1);
             require(TK_COMMA,"expected shuffle lane mask");
             Value lane=expression(0,depth+1);
@@ -440,10 +576,10 @@ struct Emitter : Cursor {
     __device__ Value primary(unsigned depth) {
         if (take(TK_LPAREN)) {
             if (fn->role!=Launcher && (kind()==TK_LONG || kind()==TK_INT_KW ||
-                                       kind()==TK_UNSIGNED || kind()==TK_FLOAT_KW)) {
+                                       kind()==TK_UNSIGNED || kind()==TK_FLOAT_KW || word(pos,"size_t"))) {
                 Type target=type();
                 require(TK_RPAREN,"expected end of cast");
-                return convert(expression(6,depth+1),target);
+                return convert(expression(8,depth+1),target);
             }
             Value a=expression(0,depth+1);
             require(TK_RPAREN,"expected ')'");
@@ -458,7 +594,7 @@ struct Emitter : Cursor {
             hostLet(r); number(4); return hostEnd(r);
         }
         if (take(TK_MINUS)) {
-            Value a=expression(6,depth+1);
+            Value a=expression(8,depth+1);
             unsigned r=fresh();
             if (fn->role==Launcher) {
                 hostLet(r); ch('-'); temp(a.reg); return hostEnd(r);
@@ -483,6 +619,16 @@ struct Emitter : Cursor {
         if (fn->role==Launcher && (kind()==TK_LPAREN || kind()==TK_LBRACK)) {
             fail("expected scalar launch expression");
             return {};
+        }
+        if (word(id,"static_cast")) {
+            require(TK_LT,"expected cast type");
+            Type t=type();
+            if (t==Void || t>=U8) fail("unsupported static_cast target");
+            require(TK_GT,"expected end of cast type");
+            require(TK_LPAREN,"expected cast argument");
+            Value value=convert(expression(0,depth+1),t);
+            require(TK_RPAREN,"expected end of cast");
+            return value;
         }
         if (word(id,"std") || word(id,"size_t")) {
             pos=id;
@@ -522,19 +668,21 @@ struct Emitter : Cursor {
         }
         if (v->decl.space==Scalar) return {v->decl.type,v->reg};
         unsigned ptr=address(*v,depth), r=fresh();
-        write(v->decl.type==U8?"ld.global.u8 ":v->decl.type==U16?"ld.global.u16 ":
+        write(v->decl.type==U8?"ld.global.u8 ":v->decl.type>=U16?"ld.global.u16 ":
               v->decl.space==Global ? "ld.global.b32 " : "ld.shared.b32 ");
         reg(r); write(", ["); reg(ptr,'d'); write("];\n");
-        return {v->decl.type>=U8?Int:v->decl.type,r};
+        return {v->decl.type==U8 || v->decl.type==U16?Int:v->decl.type,r};
     }
     __device__ int precedence(unsigned op) {
-        if (op==TK_STAR || op==TK_SLASH || op==TK_PERCENT) return 5;
-        if (op==TK_PLUS || op==TK_MINUS) return 4;
+        if (op==TK_STAR || op==TK_SLASH || op==TK_PERCENT) return 7;
+        if (op==TK_PLUS || op==TK_MINUS) return 6;
         // The lexer represents a launch terminator as TK_SHR followed by TK_GT.
-        if (op==TK_SHR || op==TK_SHL) return fn->role==Launcher ? -1 : 3;
-        if (op>=TK_LT && op<=TK_GE) return 2;
-        if (op==TK_EQ || op==TK_NE) return 1;
-        if (op==TK_AMP) return 0;
+        if (op==TK_SHR || op==TK_SHL) return fn->role==Launcher ? -1 : 5;
+        if (op>=TK_LT && op<=TK_GE) return 4;
+        if (op==TK_EQ || op==TK_NE) return 3;
+        if (op==TK_AMP) return 2;
+        if (fn->role!=Launcher && op==TK_LAND) return 1;
+        if (fn->role!=Launcher && op==TK_LOR) return 0;
         return -1;
     }
     __device__ Value binary(unsigned op, Value a, Value b) {
@@ -558,7 +706,7 @@ struct Emitter : Cursor {
                a.type==U64 || b.type==U64 ? U64 : a.type==I64 || b.type==I64 ? I64 : a.type==UInt || b.type==UInt ? UInt : Int;
         a=convert(a,t); b=convert(b,shift?UInt:t);
         unsigned r=fresh();
-        bool compare=precedence(op)==1 || precedence(op)==2;
+        bool compare=precedence(op)==3 || precedence(op)==4;
         if (compare) {
             write("setp.");
             write(op==TK_LT ? "lt" : op==TK_LE ? "le" : op==TK_GT ? "gt" :
@@ -578,11 +726,27 @@ struct Emitter : Cursor {
         return {compare?Int:t,r};
     }
     __device__ __noinline__ Value expression(int minPrec, unsigned depth) {
-        if (depth>16) fail("expression nesting exceeds 16");
+        if (depth>24) fail("expression nesting exceeds 24");
         if (!ok()) return {};
         Value a=primary(depth);
         while (ok() && precedence(kind())>=minPrec) {
             unsigned op=kind(); ++pos;
+            if (op==TK_LAND || op==TK_LOR) {
+                // Do not speculate a guarded memory load on the skipped arm.
+                if (a.type==Float || a.type>=U8) { fail("expected integer logical operand"); return {}; }
+                unsigned done=label++, r=fresh(), p=fresh();
+                write("mov.u32 "); reg(r); write(op==TK_LAND?", 0;\n":", 1;\n");
+                write(op==TK_LAND?"setp.eq":"setp.ne"); write(suffix(a.type)); ch(' ');
+                reg(p,'p'); comma(a.reg,a.type); write(", 0;\n@"); reg(p,'p');
+                write(" bra L"); number(done); finish();
+                Value rhs=expression(precedence(op)+1,depth+1);
+                if (rhs.type==Float || rhs.type>=U8) { fail("expected integer logical operand"); return {}; }
+                write("setp.ne"); write(suffix(rhs.type)); ch(' '); reg(p,'p'); comma(rhs.reg,rhs.type); write(", 0;\n");
+                write("selp.u32 "); reg(r); write(", 1, 0, "); reg(p,'p'); finish();
+                mark(done);
+                a={Int,r};
+                continue;
+            }
             Value b=expression(precedence(op)+1,depth+1);
             if (ok()) a=binary(op,a,b);
         }
@@ -636,8 +800,31 @@ struct Emitter : Cursor {
         require(TK_SEMI,"expected ';' after declaration");
     }
     __device__ void assignment(unsigned depth) {
+        bool deref=take(TK_STAR);
         unsigned id=identifier();
         if (!ok()) return;
+        if (take(TK_COLON)) {
+            require(TK_COLON,"expected qualified device call");
+            unsigned name=identifier(), target=0;
+            if (!ok()) return;
+            for (unsigned j=0;j<module->nintrinsics;++j) {
+                unsigned tok=module->intrinsics[j];
+                if (!same(name,tok)) continue;
+                if (target) fail("ambiguous device intrinsic");
+                target=tok;
+            }
+            if (!target || module->sm<90) { fail("unknown or unsupported device intrinsic"); return; }
+            require(TK_LPAREN,"expected intrinsic call");
+            require(TK_RPAREN,"expected no arguments");
+            require(TK_SEMI,"expected ';'");
+            write(word(target+7,"\"griddepcontrol.wait;\"")?"griddepcontrol.wait;\n":"griddepcontrol.launch_dependents;\n");
+            return;
+        }
+        if (word(id,"__threadfence")) {
+            require(TK_LPAREN,"expected '('"); require(TK_RPAREN,"expected ')'");
+            require(TK_SEMI,"expected ';'"); write("membar.gl;\n");
+            return;
+        }
         if (word(id,"__syncthreads")) {
             if (depth) fail("barriers must be at function scope");
             require(TK_LPAREN,"expected '('"); require(TK_RPAREN,"expected ')'");
@@ -653,24 +840,32 @@ struct Emitter : Cursor {
             return;
         }
         if (v->decl.readonly) fail("assignment through a const-qualified name");
-        unsigned ptr=v->decl.space==Scalar ? 0 : address(*v,depth);
+        if (deref && v->decl.space!=Global) fail("expected a global pointer");
+        unsigned ptr=v->decl.space==Scalar ? 0 : deref?v->reg:address(*v,depth);
         bool add=v->decl.space==Scalar && take(TK_ADD_ASSIGN);
         if (!add) require(TK_ASSIGN,"expected '='");
         Value a=expression(0,depth+1);
         if (add) a=binary(TK_PLUS,{v->decl.type,v->reg},a);
-        a=convert(a,v->decl.type>=U8?UInt:v->decl.type);
+        a=convert(a,v->decl.type==U8 || v->decl.type==U16?UInt:v->decl.type);
+        if (v->decl.type>=Half && a.type!=v->decl.type) fail("expected matching half store");
         require(TK_SEMI,"expected ';' after assignment");
         if (v->decl.space==Scalar) {
             move(v->reg,a); return;
         } else {
-            write(v->decl.type==U8?"st.global.u8 [":v->decl.type==U16?"st.global.u16 [":
+            write(v->decl.type==U8?"st.global.u8 [":v->decl.type>=U16?"st.global.u16 [":
                   v->decl.space==Global ? "st.global.b32 [" : "st.shared.b32 [");
             reg(ptr,'d'); ch(']');
         }
         comma(a.reg); finish();
     }
     __device__ void branch_if_zero(unsigned l) {
-        Value test=expression(0,0);
+        Value test{};
+        Variable* ptr=nullptr;
+        if (kind()==TK_IDENT && pos+1<end && ts.d_kind[pos+1]==TK_RPAREN)
+            for (unsigned j=0;j<nvars;++j)
+                if (vars[j].decl.space==Global && same(pos,vars[j].decl.name)) ptr=&vars[j];
+        if (ptr) { test={U64,ptr->reg}; ++pos; }
+        else test=expression(0,0);
         if (test.type==Float) fail("expected an integral condition");
         unsigned p=fresh();
         write(wide(test.type)?"setp.eq.u64 ":"setp.eq.u32 "); reg(p,'p'); comma(test.reg,test.type); write(", 0;\n@");
@@ -733,6 +928,26 @@ struct Emitter : Cursor {
             while (pos<end && ok() && kind()!=TK_RBRACE) statement(depth+1);
             require(TK_RBRACE,"expected '}'");
             nvars=saved;
+        } else if (take(TK_WHILE)) {
+            unsigned test=label++, done=label++, saved=nvars;
+            require(TK_LPAREN,"expected while condition");
+            mark(test);
+            branch_if_zero(done);
+            require(TK_RPAREN,"expected end of while condition");
+            statement(depth+1);
+            jump(test);
+            mark(done);
+            nvars=saved;
+        } else if (take(TK_DEC)) {
+            unsigned id=identifier();
+            if (!ok()) return;
+            Variable* v=lookup(id);
+            if (!v || v->decl.space!=Scalar || v->decl.readonly || v->decl.type==Float) {
+                fail("expected writable integer"); return;
+            }
+            require(TK_SEMI,"expected ';'");
+            Type t=v->decl.type;
+            write("sub"); write(suffix(t)); ch(' '); reg(v->reg,bank(t)); comma(v->reg,t); write(", 1;\n");
         } else if (take(TK_FOR)) {
             for_loop(depth);
         } else if (take(TK_IF)) {
@@ -759,7 +974,7 @@ struct Emitter : Cursor {
             require(TK_SEMI,"expected ';' after return");
             write("ret;\n");
         } else if (kind()==TK_CONST || kind()==TK_INT_KW || kind()==TK_FLOAT_KW ||
-                   kind()==TK_LONG || word(pos,"std") || word(pos,"size_t") || word(pos,"int64_t") || word(pos,"uint32_t") ||
+                   kind()==TK_LONG || word(pos,"int32_t") || word(pos,"std") || word(pos,"size_t") || word(pos,"int64_t") || word(pos,"uint32_t") ||
                    word(pos,"uint8_t") || word(pos,"uint16_t") || kind()==TK_EXTERN || kind()==TK_UNSIGNED || word(pos,"__shared__")) declaration(depth);
         else assignment(depth);
     }
@@ -913,7 +1128,9 @@ struct Emitter : Cursor {
             write(kernel ? (pointer ? ".param .u64 " : ".param .b32 ") : ".reg .b32 ");
             write("arg"); number(i);
         }
-        write(")\n{\n.reg .b32 %r<"); number(MaxRegisters);
+        ch(')');
+        if (fn->threads) { write("\n.maxntid "); number(fn->threads); write(", 1, 1"); }
+        write("\n{\n.reg .b32 %r<"); number(MaxRegisters);
         write(">;\n.reg .b64 %d<"); number(MaxRegisters);
         write(">;\n.reg .b16 %h0;\n.reg .pred %p<"); number(MaxRegisters); write(">;\n");
         for (unsigned i=0;i<fn->argc;++i) {

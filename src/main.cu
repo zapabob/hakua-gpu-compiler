@@ -68,6 +68,7 @@ struct CliOpts {
     uint32_t batch_size = 96;
     int ptx_sm = 0;
     bool emit_host = false, device_only = false;
+    PtxEntries entries{};
     bool cpp = false;
     bool host_cpp = false;
     std::string cpp_std = "c++20";
@@ -132,6 +133,7 @@ static void print_usage(FILE* fp) {
         "  --cxx-backend=host     Use installed C++ toolchain and vendor STL (-std=c++17/20/23)\n"
         "  .cpp, .cc, .cxx        Experimental C++ subset, one translation unit (Arch D)\n"
         "  --emit-host            Emit C++17 Driver API wrappers with embedded PTX (.launch.hpp)\n"
+        "  --device-entry=NAME    Extract a named global kernel (repeat for multiple entries)\n"
         "  --device-only          Emit PTX from device definitions, skipping host code\n"
         "  --ptx, -ptx            Emit device PTX for one .cu file (automatic for .cu)\n"
         "  -arch=sm_86|sm_120     Select PTX target (default sm_86)\n"
@@ -196,6 +198,20 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         if (a.rfind("-std=c++",0)==0) {
             opt.cpp_std=a.substr(5);
+            continue;
+        }
+        if (a.rfind("--device-entry=",0)==0) {
+            std::string id=a.substr(15);
+            if (id.empty() || id.size()>=sizeof(opt.entries.names[0]) || opt.entries.count>=16 ||
+                id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=std::string::npos) {
+                fprintf(stderr,"gpucc: invalid device entry name or too many entries\n");
+                return false;
+            }
+            for (unsigned j=0;j<opt.entries.count;++j)
+                if (id==opt.entries.names[j]) { fprintf(stderr,"gpucc: duplicate device entry\n"); return false; }
+            memcpy(opt.entries.names[opt.entries.count++],id.c_str(),id.size()+1);
+            opt.device_only=true;
+            if (!opt.ptx_sm) opt.ptx_sm=86;
             continue;
         }
         if (a == "--ptx" || a == "-ptx" || a == "--emit-host" || a == "--device-only") {
@@ -268,7 +284,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     for (const auto& input : opt.inputs)
         if (has_suffix(input, ".cu") && !opt.ptx_sm) opt.ptx_sm = 86;
     for (const auto& input : opt.inputs)
-        if (has_suffix(input,".cpp") || has_suffix(input,".cc") || has_suffix(input,".cxx")) opt.cpp=true;
+        if ((has_suffix(input,".cpp") || has_suffix(input,".cc") || has_suffix(input,".cxx")) &&
+            !(opt.entries.count && has_suffix(input,".hip.cpp"))) opt.cpp=true;
     if (opt.host_cpp && !opt.cpp) {
         fprintf(stderr,"gpucc: host C++ backend requires a C++ source\n");
         return false;
@@ -297,7 +314,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         bool batch=!opt.out_dir.empty() && opt.out_file.empty() && !opt.emit_host;
         bool cudaOnly=!opt.inputs.empty();
-        for (const auto& input:opt.inputs) cudaOnly &= has_suffix(input,".cu");
+        for (const auto& input:opt.inputs) cudaOnly &= has_suffix(input,".cu") || (opt.entries.count && has_suffix(input,".hip.cpp"));
         if (!cudaOnly || (!batch && (opt.inputs.size()!=1 || !opt.out_dir.empty())) ||
             !opt.emit_archive.empty() || !opt.link_inputs.empty() ||
             !opt.link_flags.empty() || opt.arch != ARCH_D_IR_PIPELINE) {
@@ -316,7 +333,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         opt.defines.push_back("__CUDA_ARCH__=" + std::to_string(opt.ptx_sm * 10));
     }
     // Bound per-wave arenas and PTX scratch independently of the C pipeline.
-    if (opt.cpp || opt.ptx_sm) opt.batch_size=std::min(opt.batch_size,32u);
+    if (opt.cpp || opt.ptx_sm) opt.batch_size=std::min(opt.batch_size,96u);
     return !opt.inputs.empty();
 }
 
@@ -950,7 +967,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
 
         if (opt.ptx_sm) {
-            if (!gpu_emit_ptx(ts, d_tus, w_count, opt.ptx_sm, opt.emit_host, opt.device_only, obj_out, wp)) {
+            if (!gpu_emit_ptx(ts, d_tus, w_count, opt.ptx_sm, opt.emit_host, opt.device_only, opt.entries, obj_out, wp)) {
                 frontend_failed = true;
                 break;
             }

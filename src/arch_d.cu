@@ -4064,6 +4064,16 @@ __global__ void k_par_local_static_init(
     }
 }
 
+// Each active parser lane owns its hot state. Keep the large cold arrays
+// in the matching global scratch entry, never shared by sibling lanes.
+template<bool Asm,bool Kernel>
+struct alignas(16) ParseLane {
+    alignas(16) uint8_t compiler[sizeof(FuncCompilerT<X64IrRec,Asm,Kernel>)];
+    int16_t local_hash[256];
+    SymCacheEntry symbols[32];
+    FieldCacheEntry fields[16];
+};
+
 template <bool ENABLE_ASM, bool KERNEL_MODEL>
 __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     TokenStreamSoA ts,
@@ -4105,29 +4115,27 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     uint32_t warps_per_blk = (blockDim.x >= 64u) ? (blockDim.x >> 5) : 1u;
     uint32_t wid = blockIdx.x * warps_per_blk + w_in_blk;
     if (par_phase == 0u && wid >= n_par_funcs) return;
-    // SMEM-resident hot parser state (~5.0 KB/block -> 50 KB at 10 blks/SM inside 64 KB SMEM carveout -> occ=10 + 64 KB L1D!)
-    // Eliminates 32-lane interleaved local-memory L1D thrashing for FuncCompilerT, local_hash[256], sym_cache[32], and field_cache[16]!
-    __shared__ alignas(16) uint8_t s_fc_raw[2][sizeof(FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>)];
-    __shared__ int16_t         s_local_hash[2][256];
-    __shared__ SymCacheEntry   s_sym_cache[2][32];
-    __shared__ FieldCacheEntry s_field_cache[2][16];
-    (void)lpw;
-    // 32-lane warp-parallel ONCE-per-worker init (~8 cycles in SMEM + ~8 cycles in VRAM!)
-    FuncScratch* my_sc = &d_scratches[wid];
-    for (uint32_t i = lane; i < 256u; i += 32u) {
-        s_local_hash[w_in_blk][i] = -1;
-        my_sc->const_memo[i].epoch = 0u;
-    }
-    s_sym_cache[w_in_blk][lane].epoch = 0u;
-    if (lane < 16u) s_field_cache[w_in_blk][lane].pad = 0u;
-    if (lane == 0u) {
-        my_sc->memo_epoch  = 1u;
-        my_sc->cache_epoch = 1u;
+    extern __shared__ __align__(16) unsigned char parse_shared[];
+    using Lane=ParseLane<ENABLE_ASM,KERNEL_MODEL>;
+    auto* warp_state=reinterpret_cast<Lane*>(parse_shared)+w_in_blk*lpw;
+    auto* warp_scratch=d_scratches+wid*lpw;
+    for (unsigned k=0;k<lpw;++k) {
+        for (unsigned i=lane;i<256;i+=32) {
+            warp_state[k].local_hash[i]=-1;
+            warp_scratch[k].const_memo[i].epoch=0;
+        }
+        warp_state[k].symbols[lane].epoch=0;
+        if (lane<16) warp_state[k].fields[lane].pad=0;
+        if (lane==0) {
+            warp_scratch[k].memo_epoch=1;
+            warp_scratch[k].cache_epoch=1;
+        }
     }
     __syncwarp();
-    if (lane != 0u) return;
-    FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>& fc =
-        *reinterpret_cast<FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>*>(s_fc_raw[w_in_blk]);
+    if (lane>=lpw) return;
+    Lane& state=warp_state[lane];
+    FuncScratch* my_sc=warp_scratch+lane;
+    auto& fc=*reinterpret_cast<FuncCompilerT<X64IrRec,ENABLE_ASM,KERNEL_MODEL>*>(state.compiler);
     FuncProf& local_prof = my_sc->prof_buf;
 
     auto run_full_func = [&](uint32_t jid, ParFuncDesc* pdesc) {
@@ -4157,10 +4165,10 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.env = &d_envs[fj.tu_id];
         fc.a   = {d_ir_arena + ir_off, 0, est_ir, 0, false};
         fc.sc  = my_sc;
-        fc.local_hash_ptr   = s_local_hash[w_in_blk];
-        fc.sym_cache_ptr    = s_sym_cache[w_in_blk];
+        fc.local_hash_ptr   = state.local_hash;
+        fc.sym_cache_ptr    = state.symbols;
         fc.sym_cache_mask   = 31u;
-        fc.field_cache_ptr  = s_field_cache[w_in_blk];
+        fc.field_cache_ptr  = state.fields;
         fc.field_cache_mask = 15u;
         fc.func_sym_id  = fj.sym_id;
         fc.func_type_id = fj.type_id;
@@ -4221,10 +4229,10 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.env = &d_envs[fj.tu_id];
         fc.a   = {d_ir_arena + ir_off, 0, est_ir, 0, false};
         fc.sc  = my_sc;
-        fc.local_hash_ptr   = s_local_hash[w_in_blk];
-        fc.sym_cache_ptr    = s_sym_cache[w_in_blk];
+        fc.local_hash_ptr   = state.local_hash;
+        fc.sym_cache_ptr    = state.symbols;
         fc.sym_cache_mask   = 31u;
-        fc.field_cache_ptr  = s_field_cache[w_in_blk];
+        fc.field_cache_ptr  = state.fields;
         fc.field_cache_mask = 15u;
         fc.func_sym_id  = fj.sym_id;
         fc.func_type_id = fj.type_id;
@@ -4281,6 +4289,17 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         return;
     }
 
+    // No split dependencies or side stream: sibling lanes can consume
+    // the sorted queue without the heavy-SM admission protocol.
+    if (lpw>1 && !n_par_funcs && !n_solo_total && !use_cas_claim) {
+        for (;;) {
+            unsigned slot=atomicAdd(d_next_job,1u);
+            if (slot>=num_jobs) return;
+            unsigned jid=d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
+            if (!d_job_par_id || d_job_par_id[jid]==UINT32_MAX) run_full_func(jid,nullptr);
+        }
+    }
+
     // Phase 1: FUSED Skeletons + Solo-SM Heavy Funcs + Dynamic Chunks + Bulk across ALL 82 SMs AT t=0!
     // Eliminates the entire serial `skel` barrier (~7-10ms/wave)!
     uint32_t smid = 0u;
@@ -4288,11 +4307,11 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     smid &= 127u;
 
     uint32_t* d_sm_owner = d_sm_heavy ? (d_sm_heavy + 132) : nullptr;
-    bool is_sm_primary = (!d_sm_owner) ? true : (atomicCAS(&d_sm_owner[smid], 0u, 1u) == 0u);
+    bool is_sm_primary = lane==0 && (!d_sm_owner || atomicCAS(&d_sm_owner[smid],0u,1u)==0u);
     const uint32_t total_top = n_par_funcs + n_solo_total;
     const uint32_t drain_lim = (n_solo_cap > 0u && solo_drain_lim < n_solo_total) ? solo_drain_lim : ((n_solo_cap > 0u) ? n_solo_total : 0u);
 
-    if (n_solo_cap > 0u && total_top > 0u && d_sm_heavy && d_heavy_armed) {
+    if (!lane && n_solo_cap > 0u && total_top > 0u && d_sm_heavy && d_heavy_armed) {
         if (is_sm_primary) {
             uint32_t h = atomicAdd(&d_heavy_armed[1], 1u);
             if (h < n_solo_cap) {
@@ -4322,7 +4341,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     }
 
     const uint32_t n_arm = (total_top == 0u) ? ((num_jobs < 24u) ? num_jobs : 24u) : 0u;
-    if (!is_sm_primary && d_sm_heavy && d_heavy_armed && n_arm > 0u) {
+    if (!lane && !is_sm_primary && d_sm_heavy && d_heavy_armed && n_arm > 0u) {
         uint64_t w0 = clock64();
         while (*((volatile uint32_t*)d_heavy_armed) < n_arm && (clock64() - w0) < 65536ULL) {}
     }
@@ -4330,7 +4349,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     const uint32_t rem_solo = (n_solo_total > drain_lim) ? (n_solo_total - drain_lim) : 0u;
     bool first_primary = is_sm_primary;
     while (true) {
-        if (!is_sm_primary && d_sm_heavy && *((volatile uint32_t*)&d_sm_heavy[smid]) != 0u) {
+        if (!lane && !is_sm_primary && d_sm_heavy && *((volatile uint32_t*)&d_sm_heavy[smid]) != 0u) {
             if (*((volatile uint32_t*)d_next_job) >= num_jobs &&
                 *((volatile uint32_t*)&d_par_sched[1u]) >= n_par_funcs &&
                 *((volatile uint32_t*)&d_heavy_armed[3]) >= rem_solo) {
@@ -4341,49 +4360,54 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
             __nanosleep(4096u);
             continue;
         }
-        // 1. Drain remaining skeletons immediately across all active SMs!
-        if (n_par_funcs > 0u && *((volatile uint32_t*)&d_par_sched[0u]) < n_par_funcs) {
-            uint32_t ord_pf = atomicAdd(&d_par_sched[0u], 1u);
-            if (ord_pf < n_par_funcs) {
-                uint32_t pf = d_par_sched[32u + PAR_MAX_FUNCS + ord_pf];
-                run_skel(pf);
-                continue;
-            }
-        }
-        // 2. Claim any ready parallel chunks from finished skeletons (~8 cycles check!)
-        if (n_par_chunks > 0u) {
-            uint32_t claimed_cid = UINT32_MAX;
-            for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) {
-                uint32_t m = *((volatile uint32_t*)&d_par_sched[2u + w]);
-                if (!m) continue;
-                uint32_t b = (uint32_t)(__ffs((int)m) - 1);
-                uint32_t pf = (w << 5) | b;
-                uint32_t c = atomicAdd(&d_par_sched[32u + pf], 1u);
-                uint32_t nc = d_par_funcs[pf].num_chunks;
-                if (c < nc) {
-                    claimed_cid = d_par_funcs[pf].chunk_base + c;
-                    if (c + 1u >= nc) atomicAnd(&d_par_sched[2u + w], ~(1u << b));
-                    break;
-                } else {
-                    atomicAnd(&d_par_sched[2u + w], ~(1u << b));
+        // Extra lanes handle independent bulk jobs only. They must never
+        // wait for a skeleton that another lane in their warp has to publish.
+        if (!lane) {
+            // 1. Drain remaining skeletons immediately across all active SMs!
+            if (n_par_funcs > 0u && *((volatile uint32_t*)&d_par_sched[0u]) < n_par_funcs) {
+                uint32_t ord_pf = atomicAdd(&d_par_sched[0u], 1u);
+                if (ord_pf < n_par_funcs) {
+                    uint32_t pf = d_par_sched[32u + PAR_MAX_FUNCS + ord_pf];
+                    run_skel(pf);
+                    continue;
                 }
             }
-            if (claimed_cid != UINT32_MAX) {
-                run_par_chunk(claimed_cid);
-                continue;
+            // 2. Claim any ready parallel chunks from finished skeletons (~8 cycles check!)
+            if (n_par_chunks > 0u) {
+                uint32_t claimed_cid = UINT32_MAX;
+                for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) {
+                    uint32_t m = *((volatile uint32_t*)&d_par_sched[2u + w]);
+                    if (!m) continue;
+                    uint32_t b = (uint32_t)(__ffs((int)m) - 1);
+                    uint32_t pf = (w << 5) | b;
+                    uint32_t c = atomicAdd(&d_par_sched[32u + pf], 1u);
+                    uint32_t nc = d_par_funcs[pf].num_chunks;
+                    if (c < nc) {
+                        claimed_cid = d_par_funcs[pf].chunk_base + c;
+                        if (c + 1u >= nc) atomicAnd(&d_par_sched[2u + w], ~(1u << b));
+                        break;
+                    } else {
+                        atomicAnd(&d_par_sched[2u + w], ~(1u << b));
+                    }
+                }
+                if (claimed_cid != UINT32_MAX) {
+                    run_par_chunk(claimed_cid);
+                    continue;
+                }
             }
-        }
-        // 3. Drain remaining heavy unsplit solo items [drain_lim .. n_solo_total)!
-        if (rem_solo > 0u && d_heavy_armed && *((volatile uint32_t*)&d_heavy_armed[3]) < rem_solo) {
-            uint32_t h2 = atomicAdd(&d_heavy_armed[3], 1u);
-            if (h2 < rem_solo) {
-                run_solo_item(d_solo_ids[drain_lim + h2]);
-                continue;
+            // 3. Drain remaining heavy unsplit solo items [drain_lim .. n_solo_total)!
+            if (rem_solo > 0u && d_heavy_armed && *((volatile uint32_t*)&d_heavy_armed[3]) < rem_solo) {
+                uint32_t h2 = atomicAdd(&d_heavy_armed[3], 1u);
+                if (h2 < rem_solo) {
+                    run_solo_item(d_solo_ids[drain_lim + h2]);
+                    continue;
+                }
             }
         }
         // 4. Bulk functions!
         uint32_t fslot = atomicAdd(d_next_job, 1u);
         if (fslot >= num_jobs) {
+            if (lane) return;
             // Check if all skeletons finished AND all ready chunks drained
             if (*((volatile uint32_t*)&d_par_sched[1u]) >= n_par_funcs &&
                 (!d_heavy_armed || *((volatile uint32_t*)&d_heavy_armed[3]) >= rem_solo)) {
@@ -5783,38 +5807,42 @@ void gpu_run_backend_arch_d(
     CUDA_CHECK(cudaMemsetAsync(d_bumps, 0, sizeof(uint32_t) * 6));
     CUDA_CHECK(cudaMemsetAsync(d_bumps + 9, 0, sizeof(uint32_t)));
 
-    // Multi-warp-per-block (2 warps/block x 8-10 blocks/SM = 16-20 warps/SM across 82 SMs!)
-    // Always set SMEM carveout >= 50% (64KB SMEM / 64KB L1D) before ParseIR (immune to ArchDPool::release_all() -> init_events() reset!)
-    int parse_carveout = 50;
-    if (const char* cv_env = getenv("GPUCC_PARSE_CARVEOUT")) {
-        int v = atoi(cv_env);
-        if (v >= 0 && v <= 100) parse_carveout = v;
-    }
-    cudaFuncSetAttribute((const void*)k_arch_d_parse_to_ir<false, false>,
-                         cudaFuncAttributePreferredSharedMemoryCarveout, parse_carveout);
-    cudaFuncSetAttribute((const void*)k_arch_d_parse_to_ir<true, true>,
-                         cudaFuncAttributePreferredSharedMemoryCarveout, parse_carveout);
-    uint32_t parse_wps = 20u;
+    uint32_t parse_wps = 24u;
     if (const char* wps_env = getenv("GPUCC_PARSE_WPS")) {
         int v = atoi(wps_env);
         if (v >= 2 && v <= 24) parse_wps = (uint32_t)v;
     }
-    uint32_t parse_lpw = 1u;
+    // Spread short queues across SMs before packing more lanes per warp.
+    uint32_t parse_lpw = total_funcs>=sm_cnt*24u ? 4u : total_funcs>=sm_cnt*4u ? 2u : 1u;
+    bool explicit_lpw=false;
     if (const char* lpw_env = getenv("GPUCC_PARSE_LPW")) {
         int v = atoi(lpw_env);
-        if (v >= 1 && v <= 8) parse_lpw = (uint32_t)v;
+        if (v >= 1 && v <= 8) { parse_lpw = (uint32_t)v; explicit_lpw=true; }
     }
+    constexpr size_t lane_bytes=sizeof(ParseLane<true,true>)>sizeof(ParseLane<false,false>)
+        ? sizeof(ParseLane<true,true>) : sizeof(ParseLane<false,false>);
+    while (parse_lpw>1 && 2*lane_bytes*parse_lpw>48u*1024u) --parse_lpw;
     const uint32_t max_parse_w = sm_cnt * parse_wps;
-    uint32_t num_workers = (total_funcs < max_parse_w) ? total_funcs : max_parse_w;
-    if (num_workers < 1) num_workers = 1;
-    uint32_t scratch_cnt = (num_workers < PAR_MAX_FUNCS) ? PAR_MAX_FUNCS : num_workers;
-    if (scratch_cnt & 1u) scratch_cnt++;
-    FuncScratch* d_scratches = P.scratches.ensure<FuncScratch>(scratch_cnt * parse_lpw);
+    // Allocate the full queue once. Growing the scratch buffer inside
+    // the timed kernel sequence serialized the device on large inputs.
+    size_t free_bytes=0, device_bytes=0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes,&device_bytes));
+    size_t budget=P.scratches.cap+free_bytes/3;
+    uint32_t scratch_cnt;
+    for (;;) {
+        const uint32_t block_workers=2*parse_lpw;
+        uint32_t jobs=total_funcs<max_parse_w*parse_lpw ? total_funcs : max_parse_w*parse_lpw;
+        scratch_cnt=((jobs+block_workers-1)/block_workers)*block_workers;
+        if (scratch_cnt<PAR_MAX_FUNCS) scratch_cnt=PAR_MAX_FUNCS;
+        if (parse_lpw==1 || size_t(scratch_cnt)*sizeof(FuncScratch)<=budget) break;
+        --parse_lpw;
+    }
+    FuncScratch* d_scratches = P.scratches.ensure<FuncScratch>(scratch_cnt);
     uint32_t* d_sm_heavy = P.sm_heavy.ensure<uint32_t>(264);
     CUDA_CHECK(cudaMemsetAsync(d_sm_heavy, 0, sizeof(uint32_t) * 264));
     uint32_t* d_heavy_armed = d_sm_heavy + 128;
 
-    const uint32_t max_warp_blocks = sm_cnt * 8u;
+    const uint32_t max_warp_blocks = sm_cnt * 12u;
     uint32_t warp_blocks = ((total_funcs + 3u) / 4u < max_warp_blocks) ? ((total_funcs + 3u) / 4u) : max_warp_blocks;
     if (warp_blocks < 1) warp_blocks = 1;
 
@@ -5983,13 +6011,32 @@ void gpu_run_backend_arch_d(
         }
 
         uint32_t total_w = total_funcs + n_par_chunks;
-        uint32_t main_workers = (total_w < max_parse_w) ? total_w : max_parse_w;
-        if (main_workers < 2u) main_workers = 2u;
-        uint32_t main_blocks = (main_workers + 1u) >> 1;
-        uint32_t need_sc = main_blocks * 2u * parse_lpw;
-        if (need_sc > scratch_cnt * parse_lpw) {
-            d_scratches = P.scratches.ensure<FuncScratch>(need_sc);
+        // For split functions, dependent chunks can wait on the skeleton
+        // in another warp. Keep those warps independent if they already fit.
+        if (!explicit_lpw && n_par_funcs && total_w<=max_parse_w) parse_lpw=1;
+        // Limit scratch growth on cards that also host other CUDA contexts.
+        uint32_t main_blocks, need_sc;
+        for (;;) {
+            uint32_t warps=(total_w+parse_lpw-1)/parse_lpw;
+            if (warps>max_parse_w) warps=max_parse_w;
+            main_blocks=warps ? (warps+1)/2 : 1;
+            need_sc=main_blocks*2*parse_lpw;
+            if (parse_lpw==1 || size_t(need_sc)*sizeof(FuncScratch)<=budget) break;
+            --parse_lpw;
         }
+        if (need_sc>scratch_cnt) d_scratches=P.scratches.ensure<FuncScratch>(need_sc);
+        int parse_carveout = parse_lpw>1 ? 100 : 50;
+        if (const char* cv_env = getenv("GPUCC_PARSE_CARVEOUT")) {
+            int v = atoi(cv_env);
+            if (v >= 0 && v <= 100) parse_carveout = v;
+        }
+        cudaFuncSetAttribute((const void*)k_arch_d_parse_to_ir<false, false>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, parse_carveout);
+        cudaFuncSetAttribute((const void*)k_arch_d_parse_to_ir<true, true>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, parse_carveout);
+        if (tr) fprintf(stderr,"[TRACE] GPU parse SMs=%u blocks=%u warps=%u lanes/warp=%u workers=%u jobs=%u scratch=%zu shared/block=%zu\n",
+                        sm_cnt,main_blocks,2*main_blocks,parse_lpw,need_sc,total_w,
+                        size_t(need_sc)*sizeof(FuncScratch),2*lane_bytes*parse_lpw);
         uint32_t max_solo_sms = (sm_cnt > 16u) ? 16u : (sm_cnt / 2u);
         if (const char* ss_env = getenv("GPUCC_SOLO_SMS")) {
             int v = atoi(ss_env);
@@ -6014,7 +6061,7 @@ void gpu_run_backend_arch_d(
             uint32_t p_lpw = (phase == 1u) ? parse_lpw : 1u;
             uint32_t cas_cl = (phase == 1u && enable_dual_lean) ? 1u : 0u;
             if (use_kern_parse) {
-                k_arch_d_parse_to_ir<true, true><<<grid_n, bdim>>>(
+                k_arch_d_parse_to_ir<true, true><<<grid_n, bdim, 2*lane_bytes*p_lpw>>>(
                     ts, pch_ts, d_envs, d_jobs, d_vals_out, total_funcs,
                     d_bumps, d_scratches, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta,
                     sm_cnt, d_sm_heavy, d_heavy_armed, phase,
@@ -6022,7 +6069,7 @@ void gpu_run_backend_arch_d(
                     d_job_par_id, d_solo_ids, n_solo_total, n_solo_cap, drain_lim, fb_ptr, n_fb, d_par_sched,
                     d_def_static, d_par_ctrl + 9, p_lpw, cas_cl, d_ptr);
             } else {
-                k_arch_d_parse_to_ir<false, false><<<grid_n, bdim>>>(
+                k_arch_d_parse_to_ir<false, false><<<grid_n, bdim, 2*lane_bytes*p_lpw>>>(
                     ts, pch_ts, d_envs, d_jobs, d_vals_out, total_funcs,
                     d_bumps, d_scratches, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta,
                     sm_cnt, d_sm_heavy, d_heavy_armed, phase,
@@ -6154,9 +6201,9 @@ void gpu_run_backend_arch_d(
         }
         int occ_blks = 0;
         if (((compile_flags & CF_KERNEL_MODEL) == 0 && h_par_ctrl[5] == 0)) {
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_blks, k_arch_d_parse_to_ir<false, false>, 64, 0);
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_blks, k_arch_d_parse_to_ir<false, false>, 64, 2*lane_bytes*parse_lpw);
         } else {
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_blks, k_arch_d_parse_to_ir<true, true>, 64, 0);
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_blks, k_arch_d_parse_to_ir<true, true>, 64, 2*lane_bytes*parse_lpw);
         }
         fprintf(stderr, "[TRACE] ParseIR done (%.2fms [plan=%.2f skel=%.2f main=%.2f st=%.2f pr=%.2f] par=%u(sw=%u,if=%u,seq=%u) ch=%u fb=%u c99=%u occ=%d slow_fn=%uKclk@tu=%u:%s(%u toks -> %u ir))\n",
                 fms, mp, ms, mm, mst, mpr, h_par_ctrl[0], h_par_ctrl[2], h_par_ctrl[3], h_par_ctrl[4],

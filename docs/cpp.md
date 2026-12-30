@@ -35,7 +35,7 @@ RTTI, ranges, smart pointers and a vector of owning objects. The
 ### Experimental GPU C++ subset
 
 Use `.cpp`, `.cc` or `.cxx` sources with Arch D. Pass `-c --outdir <dir>`
-to compile multiple sources in parallel. Each wave accepts up to 32 inputs.
+to compile multiple sources in parallel. Each wave accepts up to 96 inputs.
 After preprocessing and lexing, GPU warps index candidate template IDs.
 Each translation unit in a batch has a separate GPU parser. For a single
 flat source with at least 64 tokens, the index also marks outer closing

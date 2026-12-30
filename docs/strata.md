@@ -2,8 +2,8 @@
 
 The integration compiles the ten C sources of Strata's bundled Zstd
 decoder to AMD64 COFF on the GPU. Strata still owns the static library,
-its consumers and the final link. Two optional switches select S2 and
-weighted RMSNorm kernels for GPU compilation.
+its consumers and the final link. Optional switches select S2, weighted
+RMSNorm, Hy4 and NCX kernels for GPU compilation.
 The switch is per build directory. It never modifies the Strata checkout,
 compiler registration or global environment.
 
@@ -98,6 +98,38 @@ cmake --build build-win/strata-hy4 --target gpucc_strata_check -j1
 cmake --build build-win/strata-hy4 --target strata-hy4 -j2
 .\build-win\strata-hy4\strata-hy4.exe --version
 ```
+
+## Compile selected kernels from mixed Hy4 and NCX files
+
+Use the unified CUDA build with the real SM 120a NCX target, uv and
+Python 3.10 or later. Keep the same settings as above and add
+`-DGPUCC_STRATA_ENTRIES=ON` at configure time. Build `strata` to use the
+new objects. To check just the seven kernels, run these targets with
+the corresponding card visible as device zero.
+
+```powershell
+cmake --build build-win/strata-unified --target gpucc_entries_86_check
+cmake --build build-win/strata-unified --target gpucc_entries_120_check
+```
+
+The hook passes the original `hy4_main.hip.cpp` and `ncx_sm120.cu` to
+gpucc with repeated `--device-entry=NAME` options. The GPU searches
+128 blocks of 128 threads per translation unit and emits one PTX slice
+per selected function. Named mode accepts up to 16 distinct non-template
+global definitions with self-contained bodies and supported intrinsics.
+It skips unselected definitions and does not validate the entire file.
+
+Hy4 uses the architecture probe and top-64 log probabilities. NCX uses
+the five BF16 conversion, scaling and activation kernels. The bridge
+checks signatures, maps PTX arguments to inline assembly operands and
+keeps generated files under `gpucc-entries` in the build directory.
+NVCC builds separate kernel objects, registers launches and compiles
+the remaining source, including attention templates and header kernels.
+The first build still compiles those large files. When only a selected
+body changes, unchanged host source and declarations keep their timestamps
+so Ninja can reuse the expensive objects. Header or signature changes
+can still require a full rebuild. Math intrinsics use approximate PTX
+operations. Validate model-specific tolerances before deployment.
 
 ## Boundaries
 

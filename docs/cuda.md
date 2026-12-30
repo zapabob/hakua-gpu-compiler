@@ -11,6 +11,13 @@ ctest --test-dir build-win -R ptx_ -V
 
 The test driver loads the sample PTX through the CUDA Driver API. It checks all results against CPU calculations and verifies the untouched tail of a partial grid. Execution tests skip hardware targets absent from the visible device list. Assembly tests require a toolkit with both targets.
 
+To compile just selected kernels from a mixed CUDA file use
+`gpucc --device-entry=first --device-entry=second -arch=sm_120 input.cu -o selected.ptx`.
+This implies `--device-only`, also accepts `.hip.cpp` containing CUDA code
+and emits kernels in argument order. Missing and duplicate definitions fail.
+Only the selected definitions and recognized intrinsics are compiled.
+See [the Strata integration](strata.md) for examples and limits.
+
 For multiple `.cu` sources, pass `--outdir <dir>`. The GPU indexes definitions
 independently for each input and emits PTX 8.7 in parallel across functions
 and files. One 256-thread block per function packs the result for a bulk

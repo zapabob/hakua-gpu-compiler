@@ -44,6 +44,35 @@ function(gpucc_strata_modules group)
   message(STATUS "gpucc: compiling Strata CUDA kernels ${ARGN} to PTX")
 endfunction()
 
+# Keep launch registration and unselected code in the original CUDA target.
+function(gpucc_strata_entries target group original)
+  get_target_property(files ${target} SOURCES)
+  get_target_property(root ${target} SOURCE_DIR)
+  if(NOT original IN_LIST files)
+    message(FATAL_ERROR "Missing CUDA input ${target}/${original}")
+  endif()
+  set(tool "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/strata_entries.py")
+  set(input "${root}/${original}")
+  set(output "${CMAKE_CURRENT_BINARY_DIR}/gpucc-entries/${group}")
+  get_filename_component(local_dir "${input}" DIRECTORY)
+  file(GLOB_RECURSE entry_headers CONFIGURE_DEPENDS
+    "${local_dir}/*.h" "${local_dir}/*.hpp" "${local_dir}/*.cuh" "${local_dir}/*.inl"
+    "${engine}/include/*.h" "${engine}/include/*.hpp" "${engine}/include/*.cuh" "${engine}/include/*.inl")
+  add_custom_command(OUTPUT "${output}.cu" "${output}.cuh" "${output}.kernels.cu"
+    BYPRODUCTS "${output}.ptx"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/gpucc-entries"
+    COMMAND "${GPUCC_UV}" run --no-project python "${tool}" "${group}"
+      "${GPUCC_EXECUTABLE}" "${input}" "${output}.cu" --include "${engine}/include"
+    DEPENDS "${GPUCC_EXECUTABLE}" "${tool}" "${input}" ${entry_headers} ${headers}
+    COMMENT "gpucc PTX: ${original}" JOB_POOL gpucc_strata VERBATIM)
+  add_custom_target(gpucc_generate_${group} DEPENDS "${output}.cu" "${output}.cuh" "${output}.kernels.cu")
+  add_dependencies(${target} gpucc_generate_${group})
+  list(REMOVE_ITEM files "${original}")
+  set_property(TARGET ${target} PROPERTY SOURCES "${files};${output}.cu;${output}.kernels.cu")
+  set_source_files_properties("${output}.cu" "${output}.kernels.cu" TARGET_DIRECTORY ${target}
+    PROPERTIES GENERATED TRUE LANGUAGE CUDA)
+endfunction()
+
 function(gpucc_strata_zstd)
   if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR
      NOT CMAKE_GENERATOR STREQUAL "Ninja" OR NOT CMAKE_BUILD_TYPE STREQUAL "Release")
@@ -119,6 +148,25 @@ function(gpucc_strata_zstd)
       COMMAND "$<TARGET_FILE:gpucc_strata_reader_check>"
       WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/gpucc-zstd"
       DEPENDS gpucc_strata_reader_check VERBATIM)
+  endif()
+  if(GPUCC_STRATA_ENTRIES)
+    find_program(GPUCC_UV uv REQUIRED)
+    gpucc_strata_entries(strata_hy4 hy4 src/hy4flash/run/hy4_main.hip.cpp)
+    gpucc_strata_entries(ncx_sm120 ncx ncx/ncx_sm120.cu)
+    foreach(sm IN ITEMS 86 120)
+      set(test gpucc_entries_${sm})
+      add_executable(${test} EXCLUDE_FROM_ALL "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tests/strata_entries.cu")
+      set_target_properties(${test} PROPERTIES CUDA_ARCHITECTURES ${sm})
+      target_include_directories(${test} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gpucc-entries")
+      target_sources(${test} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gpucc-entries/hy4.kernels.cu")
+      add_dependencies(${test} gpucc_generate_hy4)
+      if(sm EQUAL 120)
+        target_compile_definitions(${test} PRIVATE TEST_NCX)
+        target_sources(${test} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gpucc-entries/ncx.kernels.cu")
+        add_dependencies(${test} gpucc_generate_ncx)
+      endif()
+      add_custom_target(${test}_check COMMAND ${test} DEPENDS ${test} VERBATIM)
+    endforeach()
   endif()
   if(GPUCC_STRATA_S2 OR GPUCC_STRATA_NORM)
     if(NOT TARGET strata_kernels OR NOT TARGET CUDA::cuda_driver OR NOT TARGET CUDA::cudart)
