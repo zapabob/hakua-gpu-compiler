@@ -109,3 +109,14 @@ __global__ void reverse64(double* out, double offset) {
 void reverse_double(double* out, double offset) {
     reverse64<<<1,64,64*sizeof(double)>>>(out,offset);
 }
+
+__global__ void conditional_local(double* output, const float* absent) {
+    int i=threadIdx.x;
+    double values[4]={i+0.5, i+1.5};
+    float parts[2];
+    parts[0]=__fsub_rn(3.0f,1.0f);
+    parts[1]=__fdiv_rn(8.0f,2.0f);
+    float extra=__fmaf_rn(parts[0],parts[1],__fmul_rn(2.0f,1.0f));
+    values[3]=__fadd_rn(extra,0.5f);
+    output[i]=i<64 ? (i==0 ? extra : values[i & 3]) : absent[i];
+}

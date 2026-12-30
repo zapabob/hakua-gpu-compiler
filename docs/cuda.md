@@ -29,6 +29,14 @@ transfer. The host restores declaration order and writes one module per input. `
   forms take binary64. `__shfl_xor_sync` handles 32-bit values. Use integral masks and an optional literal shuffle width
   of 1, 2, 4, 8, 16 or 32. All lanes named by the mask must participate.
 - Values use 32-bit `int`, `unsigned` and `float`, or 64-bit `double`. An `f` suffix selects binary32. Unsuffixed floating literals select binary64. Kernel pointers support one-dimensional subscripts. Static `__shared__` arrays use constant lengths and top-level `__syncthreads()` barriers.
+- Per-thread local arrays of 32-bit or 64-bit numeric elements accept a literal
+  length up to 4096 bytes per array. Brace initialisers zero any remaining
+  elements. An uninitialised array must be written before it is read.
+- Device expressions support nested scalar `?:` conditionals. Only the chosen
+  arm runs, including memory reads and external calls. The result has the
+  common arithmetic type. Pointer and lvalue results are unsupported.
+- Explicit `__fadd_rn`, `__fsub_rn`, `__fmul_rn`, `__fdiv_rn` and
+  `__fmaf_rn` map to round-to-nearest binary32 instructions.
 - Expressions support arithmetic and comparisons. Statements include initialized locals, assignment, `if/else`, return and integer `for` loops with `++` or `+=` updates. Built-ins expose all three axes of threadIdx, blockIdx, blockDim and gridDim.
 - Use `extern __shared__ int tile[];` for per-block dynamic storage. Unsized arrays share one base, aligned to eight bytes if any uses `double` and four otherwise. The caller must allocate enough bytes for **all** accessed indices.
 - A void host wrapper can contain a sequence of `kernel<<<grid, block[, bytes[, stream]]>>>(args);` calls to earlier definitions. Pass named arguments. Grid and block sizes accept scalars, `dim3(x[, y[, z]])` expressions, named `dim3` parameters and local constructor declarations. Missing axes default to one. Read `.x`, `.y` and `.z` in launch arithmetic. Use `sizeof(int)`, `sizeof(unsigned)`, `sizeof(float)` or `sizeof(double)` to calculate byte counts. Use `cudaStream_t` or `CUstream` parameters for streams, or zero for the default stream. Plain PTX retains launches as comments.

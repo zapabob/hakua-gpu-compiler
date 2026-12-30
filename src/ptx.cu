@@ -126,7 +126,7 @@ bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, i
         std::string header=".version 8.7\n.target sm_"+std::to_string(sm)+"\n.address_size 64\n\n";
         std::string wrappers;
         if (entries.externalMath)
-            for (const char* name:{"tanhf","logf","fast_expf","expf"})
+            for (const char* name:{"tanhf","logf","log1pf","fast_expf","expf"})
                 header+=std::string(".extern .func (.param .b32 result) gpucc_math_")+name+"(.param .b32 arg);\n";
         if (host.dynamic) header+=".extern .shared .align "+std::to_string(host.dynamic)+" .b8 $gpucc_dynamic[];\n";
         for (unsigned i=0;i<host.count;++i) {

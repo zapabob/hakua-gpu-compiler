@@ -7,6 +7,10 @@ from pathlib import Path
 
 # CUDA inline PTX constraints in source parameter order.
 GROUPS = {
+    "gdn": {
+        "conv_silu": "lllllr",
+        "gate_softplus": "llllr",
+    },
     "hy4": {
         "k_hy4_arch_probe": "l",
         "k_dfly_logp_top64": "lrlll",
@@ -34,6 +38,10 @@ def inline(name: str, abi: str, params: str, module: str) -> str:
     pattern = rf"^\.visible \.entry {name}\((.*)\)\n(?:\.maxntid .*\n)?"
     entry = unique(pattern + r"\{\n([\s\S]*?)\n\}\n(?=\n|\Z)", module)
     body = entry[2].removesuffix("ret;").replace("%", "%%")
+    # An early return exits only this wrapper. Branch within the scoped
+    # assembly block so NVCC still owns the actual kernel epilogue.
+    if "ret;" in body:
+        body = body.replace("ret;", "bra gpucc_done;") + "\ngpucc_done:\n"
     operands = []
     for i, (arg, param, code) in enumerate(
         zip(params.split(","), entry[1].split(","), abi, strict=True)
@@ -85,7 +93,9 @@ def main() -> None:
         match = unique(signature + name + r"\(([^()]*)\)\s*\{", source)
         end = source.index("\n}", match.end()) + 2
         definition = source[match.start() : end]
-        if definition.count("{") != definition.count("}") or "#" in definition:
+        if definition.count("{") != definition.count("}") or "#" in re.sub(
+            r"(?m)^[ \t]*#pragma[ \t]+unroll[ \t]*$", "", definition
+        ):
             raise ValueError(f"unsupported body in {name}")
         defs[name] = (match, end)
     ptx = args.output.with_suffix(".ptx")
@@ -125,20 +135,21 @@ def main() -> None:
     )
     helpers = []
     for name in sorted(set(re.findall(r"call \(result\), gpucc_math_(\w+),", module))):
-        if name not in {"logf", "tanhf", "expf", "fast_expf"}:
+        if name not in {"logf", "log1pf", "tanhf", "expf", "fast_expf"}:
             raise ValueError(f"unexpected math symbol {name}")
         intrinsic = "__expf" if name == "fast_expf" else name
         helpers.append(
             f'extern "C" __device__ __noinline__ float gpucc_math_{name}(float x) '
             f'{{ return {intrinsic}(x); }}\n'
         )
-    update(
-        args.output.with_suffix(".kernels.cu"),
-        include + "".join(helpers) + ns + "\n".join(kernels) + "\n}\n",
-    )
+    compiled = include + "".join(helpers) + ns + "\n".join(kernels) + "\n}\n"
+    if args.group == "gdn":
+        compiled = compiled.replace("gpucc_math_", "gpucc_gdn_math_")
+    update(args.output.with_suffix(".kernels.cu"), compiled)
     # Test-only NVCC reference. Preserve the exact original kernel bodies.
     update(args.output.with_suffix(".reference.cuh"), "\n".join(originals) + "\n")
-    anchor = "using namespace hy4;" if args.group == "hy4" else "namespace ncx::sm120 {"
+    anchor = {"hy4": "using namespace hy4;", "ncx": "namespace ncx::sm120 {",
+              "gdn": "namespace strata::kernels {"}[args.group]
     start = unique("^" + re.escape(anchor) + "$", source).start()
     source = source[:start] + include + source[start:]
     update(args.output, source)

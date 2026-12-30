@@ -158,6 +158,23 @@ fixtures does not establish reproducibility for arbitrary model inputs.
 - The bundled STL and PTX subsets cannot yet compile the entire Strata
   engine on the GPU. No native compiler fallback runs inside gpucc.
 
+## Gated DeltaNet preprocessing
+
+Add `-DGPUCC_STRATA_GDN=ON` to the unified configuration. This setting
+is independent of `GPUCC_STRATA_ENTRIES`. GPUCC reads `conv_silu` and
+`gate_softplus` from the engine's original `native_gdn_preprocess.cu`.
+The first kernel holds a four-sample history in a per-thread array. The
+second bypasses the exponential and logarithm above the softplus threshold.
+The original host code and other kernels retain their source compile options.
+
+Run `cmake --build build-win/dual --target gpucc_gdn_check -j1` to compare
+the inline PTX against the original NVCC bodies on each visible test card.
+This test checks history writes, raw output, SiLU, softplus and untouched
+tail elements. Both sides use the same non-contracting NVCC settings and
+toolkit `expf` and `log1pf` functions. These two calls require
+`--external-math`. This check does not imply equivalence to the upstream
+`--use_fast_math` build or correctly rounded transcendental functions.
+
 ## Build with GPUIR as well as GPUCC
 
 For a new unified build, use the combined hook below with the engine

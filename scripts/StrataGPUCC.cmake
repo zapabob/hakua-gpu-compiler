@@ -158,6 +158,26 @@ function(gpucc_strata_zstd)
       WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/gpucc-zstd"
       DEPENDS gpucc_strata_reader_check VERBATIM)
   endif()
+  if(GPUCC_STRATA_GDN)
+    find_program(GPUCC_UV uv REQUIRED)
+    set(gdn_source "src/kernels/cuda/native_gdn_preprocess.cu")
+    get_source_file_property(gdn_flags "${gdn_source}" TARGET_DIRECTORY strata_kernels COMPILE_OPTIONS)
+    gpucc_strata_entries(strata_kernels gdn "${gdn_source}")
+    set(gdn_dir "${CMAKE_CURRENT_BINARY_DIR}/gpucc-entries")
+    # Keep the original options for the unselected kernels in this file.
+    if(gdn_flags)
+      set_source_files_properties("${gdn_dir}/gdn.cu" TARGET_DIRECTORY strata_kernels
+        PROPERTIES COMPILE_OPTIONS "${gdn_flags}")
+    endif()
+    add_executable(gpucc_gdn_verify EXCLUDE_FROM_ALL
+      "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tests/strata_gdn.cu"
+      "${gdn_dir}/gdn.cu" "${gdn_dir}/gdn.kernels.cu")
+    add_dependencies(gpucc_gdn_verify gpucc_generate_gdn)
+    target_include_directories(gpucc_gdn_verify PRIVATE "${gdn_dir}" "${engine}/include")
+    target_compile_options(gpucc_gdn_verify PRIVATE ${gpucc_reference_flags})
+    set_target_properties(gpucc_gdn_verify PROPERTIES CUDA_ARCHITECTURES "86;120")
+    add_custom_target(gpucc_gdn_check COMMAND gpucc_gdn_verify DEPENDS gpucc_gdn_verify VERBATIM)
+  endif()
   if(GPUCC_STRATA_ENTRIES)
     find_program(GPUCC_UV uv REQUIRED)
     gpucc_strata_entries(strata_hy4 hy4 src/hy4flash/run/hy4_main.hip.cpp)

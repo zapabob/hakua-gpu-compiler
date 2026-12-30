@@ -141,6 +141,13 @@ int main(int argc, char** argv) {
     for (int i=0;i<64;++i) reversed64[i]=63.5-i;
     verify(out,reversed64,"dynamic double");
 #endif
+    CUdeviceptr absent=0;
+    void* conditionalArgs[]={&out,&absent};
+    run(module,"conditional_local",1,1,64,1,conditionalArgs);
+    std::vector<double> local(64);
+    for (int i=0;i<64;++i)
+        local[i]=i==0?10.0:i%4==0?i+0.5:i%4==1?i+1.5:i%4==2?0:10.5;
+    verify(out,local,"conditional local array");
     DRIVER(cuMemFree(out));
     DRIVER(cuMemFree(y));
     DRIVER(cuMemFree(x));
