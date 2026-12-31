@@ -24,7 +24,15 @@ function(gpucc_add_gpuir)
   else()
     message(FATAL_ERROR "Set GPUIR_ROOT and GPUIR_NVME_DIR, or GPUIR_RUN")
   endif()
-  set(activation "${CMAKE_BINARY_DIR}/gpuir-sm${GPUIR_SM}/helper.json")
+  set(suffix "")
+  if(GPUIR_GEOMETRY)
+    if(NOT GPUIR_RUN)
+      message(FATAL_ERROR "GPUIR_GEOMETRY requires an existing two-function GPUIR_RUN")
+    endif()
+    list(APPEND flags --geometry)
+    set(suffix "-geometry")
+  endif()
+  set(activation "${CMAKE_BINARY_DIR}/gpuir-sm${GPUIR_SM}${suffix}/helper.json")
   add_custom_command(OUTPUT "${activation}"
     COMMAND "${GPUCC_UV}" run --no-project python -IB "${script}"
       --build "${CMAKE_BINARY_DIR}" --sm "${GPUIR_SM}" ${flags}

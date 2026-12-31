@@ -4,6 +4,9 @@
 #include <numeric>
 
 extern "C" int ranges(int n) {
+    int bound=std::min(8,std::max(1,n));
+    if (bound!=std::clamp(n,1,8)) return -5;
+    if (std::clamp(static_cast<double>(n),1.0,8.0)!=static_cast<double>(bound)) return -6;
     int a[4]={1,2,3,n};
     int b[4]={};
     int* end=std::partial_sum(a,a+4,b);

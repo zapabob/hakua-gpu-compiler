@@ -213,11 +213,13 @@ struct DaemonVfsCache {
     // Persistent PINNED pre-faulted host staging buffer for zero-page-fault assembly + 24 GB/s H2D!
     char*  pinned_upload_ptr = nullptr;
     size_t pinned_upload_cap = 0;
+    size_t pinned_upload_floor = 64ULL << 20;
 
     char* ensure_pinned_upload(size_t bytes) {
         if (bytes > pinned_upload_cap) {
             if (pinned_upload_ptr) cudaFreeHost(pinned_upload_ptr);
-            size_t nc = (bytes < 64ULL * 1024 * 1024) ? (64ULL * 1024 * 1024) : ((bytes + (bytes >> 2) + 4095u) & ~size_t(4095u));
+            size_t nc = bytes < pinned_upload_floor ? pinned_upload_floor
+                : ((bytes + (bytes >> 2) + 4095u) & ~size_t(4095u));
             if (cudaMallocHost(&pinned_upload_ptr, nc) != cudaSuccess) {
                 pinned_upload_ptr = nullptr;
                 pinned_upload_cap = 0;

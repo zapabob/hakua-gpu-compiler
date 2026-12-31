@@ -1,5 +1,7 @@
 #include <cstdio>
 namespace strata {
+void enable(bool& flag,bool value) { flag=value; }
+int imported(bool&,int);
 int steps(int,unsigned);
 float ratio(float,double);
 bool check(const int*);
@@ -10,7 +12,10 @@ int steps(const int*,const int*);
 }
 namespace strata::artifact { int next(int); }
 int bridge(int);
+extern "C" int host_offset(int x) { return x+2; }
 int main() {
+    bool flag=false;
+    if (strata::imported(flag,39)!=42 || !flag) return 3;
     if (strata::artifact::next(20)!=41 || bridge(21)!=43) return 2;
     int x=1;
     strata::bump(x);

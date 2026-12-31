@@ -1,3 +1,90 @@
+__global__ void ordered_ranges(const float* a, const float* b, float* out, int* blocks) {
+    int i=threadIdx.x;
+    out[i]=std::min(a[i],b[i]);
+    out[i+4]=std::max(a[i],b[i]);
+    out[i+8]=std::clamp(a[i],-1.0f,1.0f);
+    blocks[i]=std::min(8,std::max(1,(i*16384+4095)/4096));
+}
+
+__global__ void optional_barrier(int* out, const int* first, const int* second) {
+    __shared__ int tile[64];
+    unsigned lane=threadIdx.x;
+    tile[lane]=lane+1;
+    if (first!=nullptr || nullptr!=second) {
+        __syncthreads();
+        out[lane]=tile[63-lane];
+    } else {
+        __syncthreads();
+        out[lane]=tile[(lane+32)%64];
+    }
+}
+
+__global__ void shared_choice(int* out, const int* src=nullptr, int add=0) {
+    __shared__ int choice;
+    if (threadIdx.x==0) {
+        choice=blockIdx.x;
+        if (nullptr!=src) choice+=src[blockIdx.x];
+        if (src==nullptr) choice+=17;
+        choice+=add;
+    }
+    __syncthreads();
+    out[blockIdx.x*blockDim.x+threadIdx.x]=choice;
+}
+void default_choice(int* out) {
+    shared_choice<<<2,32>>>(out);
+}
+
+__global__ void vector_moves(const float4* x, float4* out, int4* signed_words, uint4* masks) {
+    unsigned i=threadIdx.x;
+    float4 v=x[i];
+    const float4 saved=v;
+    v=make_float4(v.w,v.z,v.y,v.x);
+    out[i]=v;
+    out[i+8]=saved;
+    signed_words[i]=make_int4(-1,i,0,-2);
+    masks[i]=make_uint4(0xffffffffu,0x80000000u,i,1);
+}
+
+__device__ __forceinline__ void pause_step(volatile int* slot, unsigned delay) {
+    if (*slot>=3) return;
+    __nanosleep(delay);
+    *slot+=1;
+}
+
+__device__ void bounded_poll(volatile int* slot) {
+    int attempts=0;
+    while (attempts<5) {
+        pause_step(slot,100u);
+        attempts+=1;
+    }
+    if (*slot!=3) return;
+    *slot+=7;
+}
+
+__global__ void test_void_calls(volatile int* out) {
+    unsigned i=threadIdx.x;
+    volatile int* slot=out+i;
+    *slot=i;
+    bounded_poll(slot);
+    *slot+=1;
+}
+
+__device__ int read_signal(int const volatile* signal) {
+    return *signal;
+}
+
+__global__ void publish_values(volatile int* out) {
+    unsigned i=threadIdx.x;
+    int volatile* slot=out+i;
+    *slot=i+3;
+    __threadfence_block();
+    int value=read_signal(slot);
+    *slot+=7;
+    __threadfence();
+    out[i+32]=value+*(const volatile int*)slot;
+    __threadfence_system();
+}
+
 __global__ void bit_views(unsigned* words, unsigned long long* pairs) {
     unsigned i=threadIdx.x;
     float x=__uint_as_float(words[i]);
@@ -89,7 +176,7 @@ __global__ void stride(float* out, const float* input, int n) {
 }
 
 void launch(const float* x, const float* y, float* out, float gain, int n) {
-    saxpy<<<(n + WIDTH - 1) / WIDTH, WIDTH>>>(x, y, out, gain, n);
+    saxpy<<<std::max(1, (n + WIDTH - 1) / WIDTH), WIDTH>>>(x, y, out, gain, n);
 }
 
 __global__ void dynamic_reverse(const int* input, int* output) {

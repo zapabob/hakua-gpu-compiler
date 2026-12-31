@@ -18,7 +18,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def check_inputs(terminal, run, sm):
+def check_inputs(terminal, run, sm, geometry=False):
     crate = terminal / "crates" / "strata-gguf-preflight"
     for name in ("Cargo.toml", "Cargo.lock", "src/lib.rs", "src/main.rs"):
         if digest(crate / name) != digest(run / name):
@@ -29,7 +29,8 @@ def check_inputs(terminal, run, sm):
     # A development run can share the stable prefix and add more functions.
     selected = re.findall(r"^GPUIR CUDA selected=(.*)$", log, re.M)
     leaves = re.findall(r"^GPUIR CUDA leaves=(.*)$", log, re.M)
-    if not (selected == ["scalar_bytes"] and leaves == ["1"]
+    expected = ["ggml_type_geometry", "scalar_bytes"] if geometry else ["scalar_bytes"]
+    if not (sorted(selected) == expected and leaves == [str(len(expected))]
             and re.search(rf"^GPUIR CUDA device=.*\bsm_{sm}$", log, re.M)
             and re.search(r"test result: ok\. [1-9]\d* passed; 0 failed;", tests)):
         raise ValueError(f"missing successful GPUIR build or tests for sm_{sm}")
@@ -79,7 +80,9 @@ def compile_helper(build, repo, gpuir, nvme):
         return run
 
 
-def stage(build, run, sm, gpuir, nvme):
+def stage(build, run, sm, gpuir, nvme, geometry=False):
+    if geometry and not run:
+        raise ValueError("geometry requires an existing two-function GPUIR run")
     cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
     values = dict(re.findall(r"^([A-Za-z0-9_]+):\w+=(.+)$", cache, re.M))
     if not Path(values.get("GPUCC_EXECUTABLE", "")).is_file():
@@ -87,13 +90,13 @@ def stage(build, run, sm, gpuir, nvme):
     terminal = Path(values["CMAKE_HOME_DIRECTORY"]).parent / "terminal"
     if gpuir:
         run = compile_helper(build, terminal.parent, gpuir, nvme)
-    source = check_inputs(terminal, run, sm)
+    source = check_inputs(terminal, run, sm, geometry)
     probe = run / "probe.gguf"
     response = json.loads((run / f"sm_{sm}" / "response.json").read_text(encoding="utf-8"))
     if response.get("protocol") != 1 or response.get("ok") is not True:
         raise ValueError("invalid GPUIR protocol evidence")
     fingerprint = digest(source)
-    root = build / f"gpuir-sm{sm}"
+    root = build / (f"gpuir-sm{sm}-geometry" if geometry else f"gpuir-sm{sm}")
     root.mkdir(exist_ok=True)
     dest = root / fingerprint
     if not dest.exists():
@@ -113,6 +116,8 @@ def stage(build, run, sm, gpuir, nvme):
     activation = root / "helper.json"
     metadata = {"sm": sm, "helper": str(dest / EXE), "directory": str(dest),
                 "protocol": 1, "sha256": fingerprint, "run": str(run)}
+    if geometry:
+        metadata["functions"] = ["ggml_type_geometry", "scalar_bytes"]
     with tempfile.NamedTemporaryFile("w", dir=root, delete=False, encoding="ascii") as out:
         json.dump(metadata, out)
     os.replace(out.name, activation)
@@ -127,11 +132,13 @@ if __name__ == "__main__":
     mode.add_argument("--gpuir", type=Path, help="local GPUIR checkout with a built backend")
     parser.add_argument("--nvme", type=Path, help="existing GPUIR scratch directory")
     parser.add_argument("--sm", required=True, choices=("86", "120"))
+    parser.add_argument("--geometry", action="store_true", help="require both geometry and scalar_bytes")
     args = parser.parse_args()
     try:
         if bool(args.gpuir) != bool(args.nvme):
             parser.error("--gpuir requires --nvme, and vice versa")
         stage(args.build.resolve(strict=True), args.run and args.run.resolve(strict=True), args.sm,
-              args.gpuir and args.gpuir.resolve(strict=True), args.nvme and args.nvme.resolve(strict=True))
+              args.gpuir and args.gpuir.resolve(strict=True), args.nvme and args.nvme.resolve(strict=True),
+              args.geometry)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         parser.error(str(error))

@@ -11,6 +11,31 @@ ctest --test-dir build-win -R ptx_ -V
 
 The test driver loads the sample PTX through the CUDA Driver API. It checks all results against CPU calculations and verifies the untouched tail of a partial grid. Execution tests skip hardware targets absent from the visible device list. Assembly tests require a toolkit with both targets.
 
+### Packed reads and reductions
+
+The device subset supports a read-only signed-byte view of unsigned bytes,
+aligned `uint2` loads from 16-bit elements, and `__low2float` and
+`__high2float` on half pairs taken from the two words. Callers must supply
+eight-byte alignment and enough storage for each packed read.
+
+A halving loop of the form `for (int s=n/2; s>0; s>>=1) { ... }` may
+contain a block barrier when the bound is uniform and the body leaves
+the iterator alone. A block-wide early exit such as `if (row>=rows) return;`
+is supported for a constant local row copied from the block index and
+an unchanged scalar kernel argument. Lane-dependent exits remain invalid
+before a barrier.
+
+### Bounded grid sizes and scalar ranges
+
+The GPU emitter recognises `std::min`, `std::max` and `std::clamp` as
+value expressions with matching scalar arguments. Device expressions
+support 32- and 64-bit integers, float and double. Launch expressions use
+the existing checked integer arithmetic, for example
+`kernel<<<std::min(8, std::max(1, (n + 4095) / 4096)), 256>>>(p);`.
+The emitter evaluates each argument once. Ordered comparisons keep the
+first operand on ties. Comparator and initializer-list overloads are
+unsupported. This path does not require parsing a vendor STL header.
+
 ### Different kernels in each input
 
 Use `--next-unit` to give each input its own kernel and helper list within
@@ -40,6 +65,12 @@ checks conflicting options in each input before starting the batch.
 Use `--next` for different targets, definitions or include paths. Host wrappers
 and single-file output via `-o` are unavailable with `--next-unit`.
 
+With `GPUCC_TRACE=1`, `[TRACE-STAGING]` reports the number and size of
+pinned host buffers reserved for object output across a `--next` sequence.
+PTX-only sequences reserve none. C and C++ jobs share one buffer unless
+a job spans multiple waves, when a second buffer allows writing one wave
+while compiling the next. VFS uploads use a separate buffer that grows on demand.
+
 ### Named extraction
 
 To compile just selected kernels from a mixed CUDA file use
@@ -64,10 +95,11 @@ are supported. The index holds 64 candidate declarations and 128 namespace
 blocks per input, with up to 16 path components. Namespace aliases, using
 directives and general constant expression evaluation are outside this subset.
 Use `--device-helper=convert_bits` alongside `--device-entry=pack` to
-select a scalar-returning `__device__` function from the same preprocessed
+select a scalar or void `__device__` function from the same preprocessed
 input, including headers. The GPU indexes helpers before kernels and
 inlines their calls. List helper dependencies before their callers.
-The combined limit is 16 names, with at least one kernel. Named helper
+The development build accepts 64 names per input, including at least
+one kernel. In v0.2.4 the combined limit is 16. Named helper
 lookup supports a single-token return type and an optional `inline` or
 `__forceinline__` qualifier after `__device__`.
 See [the Strata integration](strata.md) for examples and limits.
@@ -79,14 +111,21 @@ and files. For inputs with 32 to 32,768 tokens and no explicit selection,
 are parsed concurrently. The compiler checks body boundaries, duplicate names
 and full coverage before accepting the result. Other cases use the ordered
 parser, including declarations that depend on constants or template arguments.
-Set `GPUCC_TRACE=1` to see the accepted signature count per wave.
+Set `GPUCC_TRACE=1` to see the compiler GPU name, compute capability, SM
+count and accepted signature count per wave. The compiler GPU may differ
+from the architecture selected by `-arch`.
 One warp per input computes the range of jobs in declaration order.
 At 32 or more definitions per SM on average, eight threads per block emit
 independent definitions. Smaller batches isolate each definition in its own
 warp. Up to 16 blocks of 256 threads per function pack the result for a bulk
 transfer. The host restores declaration order and writes one module per input. `ptxas` is used for validation. See [the CUDA examples](../tests/ptx_kernels.cu) for the supported syntax.
 
-- Kernels use `__global__ void` with plain names, optionally `extern "C"`. Define scalar-returning `__device__` helpers before their callers. Overloads and recursion are unsupported.
+- Kernels use `__global__ void` with plain names, optionally `extern "C"`. Define `__device__` helpers before their callers. Overloads and recursion are unsupported.
+- In development builds a void helper may fall through or use `return;`.
+  Call it as a statement. A return from an inlined helper resumes the
+  caller. Scalar helpers still require a final return. For example,
+  `__device__ void pause_once(unsigned ns) { __nanosleep(ns); }`
+  emits a register-based `nanosleep.u32` on supported targets.
 - Device helpers can take typed pointers to global, shared and thread-local
   arrays. Pass a named pointer or array, preserving the element type and
   const qualification. The emitter uses generic addresses inside the helper.
@@ -232,6 +271,76 @@ bytes. Oversized requests fail without launching. Plain PTX users must configure
 the attribute in their own driver code. See [the integration test](../tests/ptx_driver.cpp)
 for context setup and result checks.
 
+## Shared scalars and optional kernel arguments
+
+In development builds, a static shared scalar such as `__shared__ int hit;`
+reserves one element per block. A thread can assign or update it. Use
+`__syncthreads()` before other threads read the result. Uninitialised
+storage has no defined value. The declaration does not accept an initialiser.
+
+Kernel parameters may have trailing defaults of integer literal `0` or,
+for a pointer, `nullptr`. Generated C++ launch code supplies the omitted
+values. Raw PTX still requires all arguments. A named global pointer can
+be compared with `nullptr` on either side of `==` or `!=`.
+
+A kernel can use `__syncthreads()` inside a branch when the condition
+consists of these comparisons on unchanged kernel pointer arguments,
+optionally joined by `&&` or `||`. The entire block receives the same
+pointer values. This rule does not extend to loads through those pointers.
+The compiler rejects direct barriers in loops, under unproven conditions
+and following a possible kernel return. For example,
+
+```cuda
+if (done != nullptr || flag != nullptr) {
+    __syncthreads();
+    if (threadIdx.x == 0) __threadfence_system();
+}
+```
+
+## Four-component vector transfers
+
+Development builds support aligned global pointers to `float4`, `int4`
+and `uint4`. Each index advances 16 bytes. A vector load or store uses
+four 32-bit registers and preserves the bits of every lane. The caller
+must provide a 16-byte aligned address. For example,
+
+```cuda
+__global__ void reverse_lanes(const float4* src, float4* dst) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    float4 v = src[i];
+    dst[i] = make_float4(v.w, v.z, v.y, v.x);
+}
+```
+
+Use an initialised local vector for component reads. Whole-vector
+assignment, the matching four-argument constructors and indexed reads
+through an explicit same-type `const_cast` are supported. Component
+stores, vector arithmetic, by-value parameters and vector arrays in
+shared or local memory are outside this subset.
+
+## Volatile pointers and memory fences
+
+The development compiler accepts `volatile T*`, `const volatile T*` and
+equivalent qualifiers after the element type. Use `*p` or `p[i]` to
+access a value. Kernel pointer accesses emit `ld.volatile.global` or
+`st.volatile.global`. Device helpers use generic addresses. Pointer
+aliases and helper calls must preserve the pointee qualifiers. Volatile
+scalars and passing volatile pointers to atomic operations are rejected.
+An immediate cast such as `*(volatile unsigned*)p` adds qualifiers for
+one access. The element type must stay the same. `*p += n` updates the
+pointed-to value, whereas `p += n` advances the pointer.
+
+| CUDA statement | PTX emitted |
+| --- | --- |
+| `__threadfence_block();` | `membar.cta;` |
+| `__threadfence();` | `membar.gl;` |
+| `__threadfence_system();` | `membar.sys;` |
+
+The compiler emits these fences at the source statement. They do not
+introduce a block rendezvous. The mapped-memory tests synchronise the
+stream before reading the host buffer. They do not test concurrent host
+polling or establish correctness for arbitrary synchronisation protocols.
+
 ## Atomic updates
 
 Kernels and device helpers can apply `atomicAdd`, `atomicSub`, `atomicMin`, `atomicMax`,
@@ -296,3 +405,12 @@ so direct rounding gives `0x3f800001`. For comparison builds, use
 binary64. Hexadecimal literals still round directly. CTest compares ten
 constants against fixed IEEE bit patterns in strict mode and against
 the installed NVCC in compatibility mode. Other toolchains may differ.
+
+### BF16 unpacking and block reductions
+
+The device compiler recognises the scalar unpacking idiom
+`float x; std::memcpy(&x, &u, 4);` for a 32-bit integer bit pattern.
+Shifting a BF16 payload into the upper half of `u` before the copy preserves
+the bits without a numeric conversion. This support is limited to the
+recognised form. The barrier analysis also accepts uniform halving loops
+with `i >>= 1` in the supported reduction pattern.

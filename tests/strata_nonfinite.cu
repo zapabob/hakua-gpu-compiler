@@ -45,7 +45,22 @@ int main() {
             CHECK(cudaMemcpyAsync(x,bits.data(),bits.size()*sizeof(unsigned),cudaMemcpyHostToDevice,st));
             CHECK(cudaMemsetAsync(got,0xff,bytes,st));
             CHECK(cudaMemsetAsync(ref,0xfe,bytes,st));
-            strata::kernels::logits_nonfinite_rows(x,rows,n,got,st);
+            if (n==8193) {
+                // Exercise graph replay after the module has been initialised.
+                cudaGraph_t graph;
+                cudaGraphExec_t exec;
+                CHECK(cudaStreamBeginCapture(st,cudaStreamCaptureModeThreadLocal));
+                strata::kernels::logits_nonfinite_rows(x,rows,n,got,st);
+                CHECK(cudaStreamEndCapture(st,&graph));
+                CHECK(cudaGraphInstantiate(&exec,graph,0));
+                CHECK(cudaGraphLaunch(exec,st));
+                CHECK(cudaMemsetAsync(got,0xff,bytes,st));
+                CHECK(cudaGraphLaunch(exec,st));
+                CHECK(cudaGraphExecDestroy(exec));
+                CHECK(cudaGraphDestroy(graph));
+            } else {
+                strata::kernels::logits_nonfinite_rows(x,rows,n,got,st);
+            }
             reference::logits_nonfinite_kernel<<<dim3(blocks,rows),256,0,st>>>(x,n,per,ref);
             CHECK(cudaGetLastError());
             std::vector<unsigned> actual(rows*blocks), baseline(rows*blocks);

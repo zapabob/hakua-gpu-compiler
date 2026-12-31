@@ -155,6 +155,13 @@ or `!=`. Use valid live objects. The underlying tags are private to one
 translation unit. Reference casts, `std::type_info` objects, `bad_typeid`
 and `bad_cast` are unsupported.
 
+### Scalar range algorithms
+
+The bundled `<algorithm>` supports `std::min(a,b)`, `std::max(a,b)` and
+`std::clamp(x,lo,hi)` for matching scalar template arguments. These overloads
+return values. Reference binding, custom comparators and initializer lists
+are outside this subset. Supply ordered bounds to `clamp`.
+
 ### Templates and virtual calls
 
 Class templates accept one or two type parameters. The device scans the

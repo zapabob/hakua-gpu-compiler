@@ -1304,6 +1304,9 @@ struct FuncCompilerT {
             bool is_kern = is_kernel_model();
             int pd = 0, bd = 0, sd = 0;
             while (true) {
+                // A preceding operand can change a local before the next read.
+                // The constant table still describes entry to the expression.
+                if (any_se && has_any_const_local) return memo_bstore(false, 0, false, false);
                 int64_t sv = 0; bool sse = false;
                 bool try_seg = all_const || is_kern || (p - seg_s <= 4u);
                 if (try_seg && is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr)) {
@@ -1350,6 +1353,7 @@ struct FuncCompilerT {
             bool is_kern = is_kernel_model();
             int pd = 0, bd = 0, sd = 0;
             while (true) {
+                if (any_se && has_any_const_local) return memo_bstore(false, 0, false, false);
                 int64_t sv = 0; bool sse = false;
                 bool try_seg = all_const || is_kern || (p - seg_s <= 4u);
                 if (try_seg && is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr)) {

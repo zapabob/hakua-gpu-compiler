@@ -6,8 +6,9 @@ import sys
 from pathlib import Path
 
 import pytest
+from scripts.strata_entries import direct_launches
 
-from scripts.strata_entries import Entry, compile_entries, inline, render, unique, update
+from scripts.strata_entries import Entry, compile_entries, definition_params, inline, render, unique, update, validate_body
 
 MODULE = """.visible .entry k(.param .u64 arg0, .param .b32 arg1)
 {
@@ -19,6 +20,25 @@ mov.u32 %r2, %tid.x;
 ret;
 }
 """
+
+
+def test_kernel_defaults() -> None:
+    params = "float* p = nullptr, int n=0"
+    assert definition_params(params) == "float* p, int n"
+    assert '"l"(p), "r"(n)' in inline("k", "lr", definition_params(params), MODULE)
+    with pytest.raises(ValueError, match="unsupported kernel default"):
+        definition_params("float* p, int n=0+1")
+
+
+def test_hip_only_fence_validation() -> None:
+    fence = "#if defined(__HIPCC__)  // #697: HIP only\n    __threadfence_system();\n#endif"
+    validate_body("ring", fence)
+    for invalid in (fence.replace("__HIPCC__", "__CUDACC__"),
+                    fence.replace("#endif", "#else\n    *seq=0;\n#endif"),
+                    fence.replace("__threadfence_system();", "*seq=1;"),
+                    fence.replace("HIP only", "HIP only\\")):
+        with pytest.raises(ValueError, match="unsupported body"):
+            validate_body("ring", invalid)
 
 
 def test_registers_do_not_shadow_nvcc_inputs() -> None:
@@ -75,6 +95,18 @@ def test_nonfinite_preserves_launcher(tmp_path: Path, monkeypatch: pytest.Monkey
     assert "flags[0]=0;" not in outputs[entry.output]
     assert "flags[0]=0;" in outputs[entry.output.with_suffix(".reference.cuh")]
     assert '"l"(flags)' in outputs[entry.output.with_suffix(".kernels.cu")]
+    direct_launches(entry, outputs)
+    assert "logits_nonfinite_kernel(grid,256,0,st, x,n,per,flags)" in outputs[entry.output]
+    bridge = outputs[entry.output.with_suffix(".cuh")]
+    assert module in bridge and "&x, &n, &per, &flags" in bridge
+    assert "cuKernelGetFunction" in bridge
+    with pytest.raises(ValueError, match="self-contained"):
+        direct_launches(entry, render(entry, module + "\n.extern .func f();"))
+    for replacement in (launch + launch, launch.replace(",0,st", ",0")):
+        invalid = render(entry, module)
+        invalid[entry.output] = invalid[entry.output].replace(launch, replacement)
+        with pytest.raises(ValueError):
+            direct_launches(entry, invalid)
 
 
 def test_reject_drift() -> None:
@@ -96,10 +128,11 @@ def test_unchanged_output_retains_timestamp(tmp_path: Path) -> None:
     assert output.read_text() == "updated"
 
 
-def test_per_unit_selection_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mapped", [False, True])
+def test_per_unit_selection_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mapped: bool) -> None:
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, check: calls.append(cmd))
-    jobs = [Entry(g, tmp_path / (g + "_src.cu"), tmp_path / (g + ".cu"))
+    jobs = [Entry(g, tmp_path / (g + "_src.cu"), tmp_path / (g + ".cu"), mapped)
             for g in ("gdn", "elementwise", "gr", "nonfinite")]
     compile_entries("gpucc", tmp_path, jobs, tmp_path, batch_units=True)
     command, = calls
@@ -111,6 +144,14 @@ def test_per_unit_selection_boundaries(tmp_path: Path, monkeypatch: pytest.Monke
     boundary = command.index("--next-unit", second+1)
     assert "--device-only" in command[:first] and "--device-only" in command[second:boundary]
     assert "--device-helper=softplus_dev" in command[first:second]
+    assert ("--device-helper=strata_spin_pause" in command[first:second]) == mapped
+    for name in ("signal_done_kernel", "copy_i32_from_mapped_kernel", "doorbell_ring_kernel",
+                 "doorbell_wait_kernel", "copy_from_mapped_kernel", "scatter_rows_kernel",
+                 "copy_rows_from_mapped_kernel", "scatter_rows_and_signal_kernel",
+                 "scatter_rows_and_signal_fixed_kernel"):
+        flag = f"--device-entry={name}"
+        assert command.count(flag) == int(mapped)
+        assert (flag in command[first:second]) == mapped
     assert command[:boundary].count("--external-math") == 3
     assert "--external-math" not in command[boundary:]
     assert "--fp-strict" in command[boundary:]

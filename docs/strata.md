@@ -72,7 +72,7 @@ translation unit. The source checkout is untouched.
 ## Build the decoder and check the real reader
 
 Use VS 2022 x64 Developer PowerShell with CMake 3.31, Ninja and CUDA 13.5
-on PATH. Start in the repository or the extracted Windows v0.2.4 ZIP.
+on PATH. Start in the repository or the extracted Windows v0.2.5 ZIP.
 For a ZIP, skip both compiler build commands and set
 `$compiler = (Resolve-Path bin/gpucc.exe).Path.Replace('\','/')` instead.
 Keep the matching bin, include, scripts and tests directories together.
@@ -198,8 +198,9 @@ cmake --build build-win/strata-unified --target gpucc_entries_120_check
 The hook passes the original `hy4_main.hip.cpp` and `ncx_sm120.cu` to
 gpucc with repeated `--device-entry=NAME` options. The GPU searches
 128 blocks of 128 threads per translation unit and emits one PTX slice
-per selected function. Named mode accepts up to 16 distinct non-template
-kernels and explicitly selected device helpers in total.
+per selected function. Named mode accepts up to 64 distinct non-template
+kernels and explicitly selected device helpers in total in development
+builds (16 in v0.2.4).
 It skips unselected definitions and does not validate the entire file.
 
 Hy4 uses the architecture probe and top-64 log probabilities. NCX uses
@@ -305,7 +306,39 @@ verifies the guard region. It exercises partial blocks and sends up to
 
 ## Elementwise kernels
 
-Set `-DGPUCC_STRATA_ELEMENTWISE=ON` in the unified build. GPUCC compiles
+GPUCC v0.2.5 supports nine additional kernels.
+Enable both options in the unified build directory to compile the mapped
+integer and `float4` copies, conditional row copy, row scatter with or
+without completion signals, stream completion signal and doorbell
+increment and wait kernels with GPUCC.
+
+```powershell
+cmake -S $engine -B build-win/strata-unified -DGPUCC_STRATA_ELEMENTWISE=ON -DGPUCC_STRATA_MAPPED_IO=ON
+cmake --build build-win/strata-unified --target gpucc_elementwise_check -j1
+```
+
+This selects seventeen kernels and four helpers, including the inline
+`strata_spin_pause` from `dp4a.hpp`. The check exercises the original Strata host
+calls with mapped host buffers. After one non-blocking stream query, the
+CPU polls the GPUCC and NVCC completion words and doorbell counters for up
+to three seconds. Counter cases include unsigned rollover.
+The check then synchronises the stream and compares the copied data and
+guard values. The Strata wait runs only after the counters match. A
+separate PTX test exercises the sleep instruction in a bounded loop.
+The vector check compares the GPUCC and NVCC paths with the expected
+bits for 65,540 copied floats and three scattered rows of 516 floats.
+It checks untouched guards and the gap between destination rows.
+The conditional row test runs with both omitted arguments and an explicit
+ready flag. It copies four rows of 516 floats, varying the number of rows
+to zero from none to all four, and compares every output bit with the
+reference kernel and a CPU calculation.
+The scatter tests also cover a fixed grid with zero, two or all four
+rows active and a three-block grid with each combination of completion
+and flag pointers. After synchronisation they check the mapped signals,
+the reset block counters and the destination buffers.
+Keep `GPUCC_STRATA_MAPPED_IO` off with v0.2.4.
+
+With `-DGPUCC_STRATA_ELEMENTWISE=ON` alone, GPUCC compiles
 eight entries from `elementwise.cu`. The remaining kernels and host
 launchers stay with NVCC. SiLU computes the exponential in binary64 via
 the CUDA device library and rounds the result of the division to binary32.
@@ -323,6 +356,76 @@ without weights, including both sides of the 256-column cache boundary.
 Four guard rows detect writes from excess warps in the last block.
 This entry is separate from the `GPUCC_STRATA_NORM` module.
 All comparisons include guard elements after the array.
+
+## Packed S2 kernels and QSA defaults
+
+For a unified Windows build configured with the GPUCC hook, enable
+the following switches. These options are independent of GPUIR.
+
+~~~powershell
+cmake -S $engine -B $build -DGPUCC_STRATA_S2=ON -DGPUCC_STRATA_NORM=ON -DGPUCC_STRATA_PACKED_S2=ON -DGPUCC_STRATA_QSA_DEFAULTS=ON
+cmake --build $build --target gpucc_strata_bitexact_check gpucc_qsa_defaults_check -j1
+~~~
+
+The packed S2 switch requires S2. It replaces the NVCC objects for
+`s2_gemv_quads.cu` and `s2_gemv_q8.cu` with GPUCC device code from the
+original files. The existing C++ S2 bridge supplies the launch interface.
+The Q8 path keeps a non-null stream asynchronous. The comparison target
+uses NVCC to compile separate reference objects with contraction disabled.
+
+The QSA switch replaces the MSVC object for `native_qsa_indexer_defaults.cpp`.
+The build checks the include list, setter declarations and public signatures
+against the source tree. It substitutes the required external declarations
+for those headers and marks exported functions with `extern "C++"`.
+GPUCC compiles the original function bodies. The MSVC test caller checks
+the resulting Win64 symbols and Boolean references over 320 combinations.
+This is a narrow header projection. It does not compile the entire vendor STL.
+
+## Compile the resident KV reference with GPUCC
+
+Add `-DGPUCC_STRATA_RESIDENT=ON` to the unified Windows configuration.
+The hook retains the `strata_resident_ref` static library and its include
+interface. GPUCC compiles the original `src/core/resident.c`. Run
+`cmake --build <build> --target gpucc_resident_check -j1` to compile
+Strata's own C17 test with GPUCC, link it against that library and execute it.
+The Windows SDK, librarian, linker and CRT are still required.
+
+In the tested Strata 0.20.2 configuration the decoder and resident reference
+cover all C compilation in the Ninja dependency graph for `strata`.
+With both packed S2 and QSA switches enabled the graph contains 107 C++
+and 106 CUDA compiler edges, down from 108 of each. These counts
+depend on the checkout and build options. They exclude unrelated test targets.
+
+## BF16 GEMV and direct PTX launches
+
+In a unified Windows build already configured with the GPUCC hook, enable
+BF16 alongside S2. The direct PTX option applies only to enabled routing and
+nonfinite groups. Both switches default to off.
+
+```powershell
+cmake -S $engine -B $build -DGPUCC_STRATA_S2=ON -DGPUCC_STRATA_NORM=ON `
+  -DGPUCC_STRATA_BF16=ON -DGPUCC_STRATA_ROUTING=ON `
+  -DGPUCC_STRATA_NONFINITE=ON -DGPUCC_STRATA_DIRECT_PTX=ON
+cmake --build $build -j1 --target gpucc_strata_bitexact_check gpucc_routing_check gpucc_nonfinite_check
+```
+
+GPUCC compiles the four BF16 kernels from the original translation unit for
+SM 86 and SM 120. The existing MSVC bridge compiles the extracted host code,
+including the choice of kernel and stream. The comparison target still
+builds the original kernels with NVCC as a reference.
+
+For routing and nonfinite detection, the CUDA driver loads GPUCC's standalone
+SM 86 PTX and resolves the function in the current context. The driver may
+JIT on first use. Initialise the kernels before capturing a graph. The two
+generated inline PTX translation units drop out of the Strata build. NVCC
+still compiles the remaining code in the two mixed translation units.
+The hook rejects unexpected launch configurations and external PTX symbols.
+Disable the direct option to restore the inline PTX path.
+
+On engine revision `ce989bd52`, enabling both switches on top of the
+213-invocation configuration above leaves 107 MSVC and 103 NVCC invocations
+in the dependency graph for `strata`. This is a build graph count. It does
+not establish whole-program equivalence or measure build time.
 
 ## Build with GPUIR as well as GPUCC
 
@@ -358,7 +461,9 @@ options to the configure command above, before building `strata`:
 
 Keep `GPUCC_STRATA_ENTRIES=ON` for Hy4 and NCX. On the 0.20.1 source
 tree these seven groups produce 29 PTX entries under `gpucc-entries`.
-On 0.20.2, add `-DGPUCC_STRATA_HY4_EMBED=ON` for eight groups and 33 PTX entries. Use `-DGPUCC_STRATA_BATCH_UNITS=ON` with v0.2.4 to batch compatible sources. S2 and weighted RMSNorm have separate modules. To check the reader and
+On 0.20.2, add `-DGPUCC_STRATA_HY4_EMBED=ON` for eight groups and 33 PTX entries.
+With the development compiler and `-DGPUCC_STRATA_MAPPED_IO=ON`, the same
+eight groups provide 42 entries. Use `-DGPUCC_STRATA_BATCH_UNITS=ON` with v0.2.4 to batch compatible sources. S2 and weighted RMSNorm have separate modules. To check the reader and
 stage the helper before the full link, run
 `cmake --build build-win/dual --target gpucc_strata_check gpuir_strata_helper -j1`.
 The remaining engine sources still need the host compiler and NVCC.
@@ -382,9 +487,18 @@ Read the manifest only after a successful build or staging step, then
 start Strata Terminal from that PowerShell session. The example sets
 `STRATA_NATIVE_HELPERS` to `gguf-preflight` and `STRATA_NATIVE_HELPER_DIR`
 to the verified folder in that session. No registry or global PATH changes
-are made. Both variants run on x86-64. GPUIR generates `scalar_bytes`,
+are made. Both variants run on x86-64. By default GPUIR generates `scalar_bytes`,
 LLVM handles the remaining Rust code, and the Terminal calls this program
 during GGUF inspection. The helper is separate from the engine executable.
+
+For a trusted two-function run, set `-DGPUIR_GEOMETRY=ON` alongside
+`-DGPUIR_RUN=<run-directory>` or pass `--geometry` with `--run` to
+`strata_gpuir.py`. The check requires exactly `scalar_bytes` and
+`ggml_type_geometry`, with two generated functions. Read the separate
+`gpuir-sm120-geometry/helper.json` (or `gpuir-sm86-geometry/helper.json`).
+This mode consumes an existing build. It leaves the single-function
+manifest and the shared GPUIR backend untouched. Rustc still supplies
+the Rust front end and LLVM handles the rest of the crate.
 
 ## Split expert trace verification
 

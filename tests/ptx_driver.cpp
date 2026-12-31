@@ -36,6 +36,22 @@ int main(int argc, char** argv) {
     DRIVER(cuMemAlloc(&y,size*4));
     DRIVER(cuMemAlloc(&out,size*4));
 
+    // Compare raw bits so NaN payloads and the sign of zero are observable.
+    {
+        const unsigned lhs[]={0x80000000u,0x7fc01234u,0xc0000000u,0x40000000u};
+        const unsigned rhs[]={0,0x3f800000u,0x7fc04321u,0xc0000000u};
+        CUdeviceptr blocks;
+        DRIVER(cuMemAlloc(&blocks,16));
+        DRIVER(cuMemcpyHtoD(x,lhs,sizeof(lhs)));
+        DRIVER(cuMemcpyHtoD(y,rhs,sizeof(rhs)));
+        void* args[]={&x,&y,&out,&blocks};
+        run(module,"ordered_ranges",1,1,4,1,args);
+        verify<unsigned>(out,{lhs[0],lhs[1],lhs[2],rhs[3],lhs[0],lhs[1],lhs[2],lhs[3],
+                              lhs[0],lhs[1],0xbf800000u,0x3f800000u},"ordered algorithms");
+        verify<int>(blocks,{1,4,8,8},"bounded grid");
+        DRIVER(cuMemFree(blocks));
+    }
+
     std::vector<float> a(size), b(size), expected(size,-99.0f);
     int n=239;
     float gain=2.5f;
@@ -143,6 +159,14 @@ int main(int argc, char** argv) {
     verify(out,reversed64,"dynamic double");
 #endif
     CUdeviceptr absent=0;
+    for (unsigned flags=0;flags<4;++flags) {
+        CUdeviceptr first=flags&1?x:0, second=flags&2?y:0;
+        void* optional[]={&out,&first,&second};
+        run(module,"optional_barrier",1,1,64,1,optional);
+        std::vector<int> tile(64);
+        for (int i=0;i<64;++i) tile[i]=flags?64-i:(i+32)%64+1;
+        verify(out,tile,"block-uniform barrier and cross-warp reads");
+    }
     void* conditionalArgs[]={&out,&absent};
     run(module,"conditional_local",1,1,64,1,conditionalArgs);
     std::vector<double> local(64);
@@ -236,7 +260,53 @@ int main(int argc, char** argv) {
         blocks[b*128+98]=96;
     }
     verify(out,blocks,"block votes and shared memory visibility");
+    DRIVER(cuMemsetD32(out,0,64));
+    run(module,"test_void_calls",1,1,32,1,values);
+    std::vector<int> polled(64);
+    for (int i=0;i<32;++i) polled[i]=i<=3?11:i+1;
+    verify(out,polled,"void calls, inline returns and bounded nanosleep");
+    DRIVER(cuMemsetD32(out,0,96));
+    run(module,"publish_values",1,1,32,1,values);
+    std::vector<int> published(96);
+    for (int i=0;i<32;++i) {
+        published[i]=i+10;
+        published[i+32]=2*(i+3)+7;
+    }
+    verify(out,published,"volatile pointer loads, stores, fences and untouched tail");
     std::vector<unsigned> words{0,0x80000000u,1,0x7f800000u,0xff800000u,0x7fc00042u,0x7f800001u};
+    std::vector<unsigned> lanes(32), reordered(64), masks, signed_words;
+    for (unsigned i=0;i<32;++i) {
+        lanes[i]=words[i%words.size()];
+        reordered[i^3]=reordered[i+32]=lanes[i];
+    }
+    for (unsigned i=0;i<8;++i) {
+        masks.insert(masks.end(),{0xffffffffu,0x80000000u,i,1u});
+        signed_words.insert(signed_words.end(),{0xffffffffu,i,0u,0xfffffffeu});
+    }
+    DRIVER(cuMemcpyHtoD(x,lanes.data(),lanes.size()*sizeof(unsigned)));
+    CUdeviceptr mask_out=y+32*sizeof(unsigned);
+    void* vectors[]={&x,&out,&y,&mask_out};
+    run(module,"vector_moves",1,1,8,1,vectors);
+    verify(out,reordered,"float4 lane reversal and unmodified saved copy");
+    verify(y,signed_words,"int4 constructor");
+    verify(mask_out,masks,"uint4 constructor");
+    std::vector<int> choice(64);
+    for (int i=0;i<64;++i) choice[i]=17+i/32;
+#ifdef GPUCC_HEADER
+    DRIVER(launch_default_choice(module,out));
+    DRIVER(cuCtxSynchronize());
+#else
+    int zero=0;
+    void* defaults[]={&out,&absent,&zero};
+    run(module,"shared_choice",2,1,32,1,defaults);
+#endif
+    verify(out,choice,"shared scalar and omitted kernel arguments");
+    int input_rows[]={42,-8}, extra=9;
+    DRIVER(cuMemcpyHtoD(x,input_rows,sizeof(input_rows)));
+    void* explicit_args[]={&out,&x,&extra};
+    run(module,"shared_choice",2,1,32,1,explicit_args);
+    for (int i=0;i<64;++i) choice[i]=input_rows[i/32]+i/32+extra;
+    verify(out,choice,"shared scalar and pointer comparison");
     std::vector<U64> pairs64{0,1ull<<63,1,0x7ff0000000000000ull,0xfff0000000000000ull,
                              0x7ff8000000000042ull,0x7ff0000000000001ull};
     DRIVER(cuMemcpyHtoD(x,words.data(),words.size()*sizeof(unsigned)));

@@ -30,9 +30,15 @@ static int exercise(int n, int experts, bool skew) {
         std::fill(cur,mx+1,-1);
         int blocks=(n+threads-1)/threads;
         if (gpucc) {
+#ifdef GPUCC_DIRECT_PTX
+            gpucc_routing::k_route_count(blocks,threads,0,nullptr,ids,n,cnt);
+            gpucc_routing::k_route_scan(1,32,0,nullptr,cnt,experts,bounds,cur,mx);
+            gpucc_routing::k_route_scatter(blocks,threads,0,nullptr,ids,n,k,cur,dst,src,inv);
+#else
             gpucc_routing::k_route_count<<<blocks,threads>>>(ids,n,cnt);
             gpucc_routing::k_route_scan<<<1,32>>>(cnt,experts,bounds,cur,mx);
             gpucc_routing::k_route_scatter<<<blocks,threads>>>(ids,n,k,cur,dst,src,inv);
+#endif
         } else {
             reference::k_route_count<<<blocks,threads>>>(ids,n,cnt);
             reference::k_route_scan<<<1,32>>>(cnt,experts,bounds,cur,mx);

@@ -243,14 +243,14 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a.rfind("--device-entry=",0)==0 || a.rfind("--device-helper=",0)==0) {
             bool helper=a.rfind("--device-helper=",0)==0;
             std::string id=a.substr(helper?16:15);
-            if (id.empty() || id.size()>=sizeof(opt.entries.names[0]) || opt.entries.count>=16 ||
+            if (id.empty() || id.size()>=sizeof(opt.entries.names[0]) || opt.entries.count>=PtxEntries::Capacity ||
                 id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=std::string::npos) {
                 fprintf(stderr,"gpucc: invalid device entry name or too many entries\n");
                 return false;
             }
             for (unsigned j=0;j<opt.entries.count;++j)
                 if (id==opt.entries.names[j]) { fprintf(stderr,"gpucc: duplicate device entry\n"); return false; }
-            if (helper) opt.entries.helperMask |= 1u<<opt.entries.count;
+            if (helper) opt.entries.helperMask |= 1ull<<opt.entries.count;
             memcpy(opt.entries.names[opt.entries.count++],id.c_str(),id.size()+1);
             opt.device_only=true;
             if (!opt.ptx_sm) opt.ptx_sm=86;
@@ -470,9 +470,26 @@ static int init_compiler_device() {
         fprintf(stderr, "gpucc: selected compiler GPU %d\n", selected);
     }
     CUDA_CHECK(cudaSetDevice(selected));
+    if (getenv("GPUCC_TRACE")) {
+        // Visible ordinals can be remapped independently of the PTX target.
+        cudaDeviceProp props{};
+        CUDA_CHECK(cudaGetDeviceProperties(&props, selected));
+        fprintf(stderr, "gpucc: compiler GPU %d (%s) sm_%d%d SMs=%d\n",
+                selected, props.name, props.major, props.minor, props.multiProcessorCount);
+    }
     CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, gpucc::stack_bytes));
     (void)gpu_dev_info();
     return selected;
+}
+
+static size_t output_slot_limit() {
+    return (gpu_dev_info().vram_bytes >= (20ULL << 30) ? 160ULL : 64ULL) << 20;
+}
+
+static size_t output_slot_bytes(size_t inputs, size_t batch) {
+    if (inputs < 32) return 8ULL << 20;
+    return std::min(output_slot_limit(),
+                    std::max<size_t>(16ULL << 20, std::min(inputs, batch) * 240ULL * 1024));
 }
 
 struct DaemonState {
@@ -504,14 +521,26 @@ struct DaemonState {
         }
     }
 
-    void init_once() {
+    void init_once(const std::vector<CliOpts>* sequence = nullptr) {
         init_compiler_device();
-        bool high_vram = (gpu_dev_info().vram_bytes >= (20ULL << 30));
-        h_pinned_cap = high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024);
-        CUDA_CHECK(cudaMallocHost(&h_pinned[0], h_pinned_cap));
-        CUDA_CHECK(cudaMallocHost(&h_pinned[1], h_pinned_cap));
-        // Pre-allocate pinned host upload buffer (64MB) for 24 GB/s VFS H2D!
-        vfs_cache.ensure_pinned_upload(64ULL * 1024 * 1024);
+        int slots = 0;
+        if (sequence) {
+            // PTX owns its output. Only overlapping object writers need two slots.
+            for (const auto& job : *sequence) {
+                if (job.ptx_sm) continue;
+                slots = std::max(slots, job.inputs.size() > job.batch_size ? 2 : 1);
+                h_pinned_cap = std::max(h_pinned_cap, output_slot_bytes(job.inputs.size(), job.batch_size));
+            }
+            vfs_cache.pinned_upload_floor = 1ULL << 20;
+        } else {
+            slots = 2;
+            h_pinned_cap = output_slot_limit();
+            vfs_cache.ensure_pinned_upload(64ULL << 20);
+        }
+        for (int i = 0; i < slots; ++i)
+            CUDA_CHECK(cudaMallocHost(&h_pinned[i], h_pinned_cap));
+        if (getenv("GPUCC_TRACE"))
+            fprintf(stderr, "[TRACE-STAGING] slots=%d slot_bytes=%zu\n", slots, h_pinned_cap);
         // Pre-warm host VFS thread pool
         global_vfs_pool().parallel_for(16, [](size_t){}, 1);
     }
@@ -963,14 +992,9 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     std::thread bg_reg_thr;
     bool bg_reg_started = false;
     auto launch_bg_pin = [&]() {
-        if (daemon || bg_pin_started) return;
+        if (daemon || opt.ptx_sm || bg_pin_started) return;
         bg_pin_started = true;
-        bool high_vram = (gpu_dev_info().vram_bytes >= (20ULL << 30));
-        size_t cap_hi = high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024);
-        size_t est = (total_tus >= 32)
-                         ? std::min(cap_hi, std::max<size_t>(16ULL * 1024 * 1024, (size_t)opt.batch_size * 240ULL * 1024ULL))
-                         : (8ULL * 1024 * 1024);
-        h_pinned_cap = (est + 4095u) & ~size_t(4095u);
+        h_pinned_cap = output_slot_bytes(total_tus, opt.batch_size);
         h_pinned_is_mmap = true;
         int n_slots = (num_waves > 1) ? 2 : 1;
         bg_pin_thr = std::thread([&h_pinned, h_pinned_cap, n_slots]() {
@@ -1003,7 +1027,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         launch_bg_pin();
         bg_reg_started = true;
         int n_slots = (num_waves > 1) ? 2 : 1;
-        bg_reg_thr = std::thread([&]() {
+        bg_reg_thr = std::thread([&, n_slots]() {
             CUDA_CHECK(cudaSetDevice(compiler_device));
             if (bg_pin_thr.joinable()) bg_pin_thr.join();
             for (int s = 0; s < n_slots; s++) {
@@ -1763,7 +1787,7 @@ static int run_sequence(int argc, char** argv) {
         start=end+1;
     }
     DaemonState state;
-    state.init_once();
+    state.init_once(&jobs);
     for (size_t i=0;i<jobs.size();++i) {
         int rc=run_compile(jobs[i],&state);
         if (rc) {

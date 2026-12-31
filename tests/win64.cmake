@@ -16,7 +16,9 @@ if(NOT output MATCHES "--target=win64")
   message(FATAL_ERROR "Win64 CLI unavailable")
 endif()
 run(0 "${compiler}" --target=win64 --no-daemon -c "${src}/win64_min.c"
-      "${src}/win64_abi.c" "${src}/c99_torture.c" --outdir .)
+      "${src}/win64_abi.c" "${src}/win64_math.c" "${src}/c99_torture.c" --outdir .)
+run(0 link /nologo /subsystem:console /defaultlib:libcmt win64_math.obj)
+run(0 ./win64_math.exe)
 # Stress lane-private symbols, locals and constants. Link every generated
 # function from a separate MSVC TU so the compiler cannot fold away calls.
 set(functions "")

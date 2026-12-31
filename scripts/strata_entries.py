@@ -87,7 +87,7 @@ def inline(name: str, abi: str, params: str, module: str) -> str:
         label = re.search(r"\b(\w+)$", arg)
         if not label:
             raise ValueError(arg)
-        kind = "l" if "*" in arg or arg.startswith(("long long ", "unsigned long long ", "int64_t ", "uint64_t ", "size_t ")) else {"float": "f", "int": "r"}[arg.split()[0]]
+        kind = "l" if "*" in arg or arg.startswith(("long long ", "unsigned long long ", "int64_t ", "uint64_t ", "size_t ")) else {"float": "f", "int": "r", "uint32_t": "r"}[arg.split()[0]]
         ty, reg, bits = ("u64", "d", 64) if code == "l" else ("b32", "r", 32)
         if kind != code or param.strip() != f".param .{ty} arg{i}":
             raise ValueError(f"ABI changed for {name} argument {arg}")
@@ -118,6 +118,18 @@ class Entry:
     group: str
     source: Path
     output: Path
+    mapped_io: bool = False
+
+    def kernels(self) -> dict[str, str]:
+        kernels = GROUPS[self.group]
+        if self.mapped_io and self.group == "elementwise":
+            return {**kernels, "signal_done_kernel": "lr", "copy_i32_from_mapped_kernel": "lll",
+                    "doorbell_ring_kernel": "l", "doorbell_wait_kernel": "ll",
+                    "copy_from_mapped_kernel": "lll", "scatter_rows_kernel": "llll",
+                    "copy_rows_from_mapped_kernel": "llllllr",
+                    "scatter_rows_and_signal_kernel": "lllllrllr",
+                    "scatter_rows_and_signal_fixed_kernel": "lllllllr"}
+        return kernels
 
 
 def compile_entries(compiler: str, include: Path, entries: list[Entry], folder: Path,
@@ -130,10 +142,12 @@ def compile_entries(compiler: str, include: Path, entries: list[Entry], folder: 
         maths = "--fp-strict" if group in ("routing", "split_trace", "nonfinite", "hy4_embed") else "--external-math"
         flags = [f"-arch=sm_{sm}", f"-I{include}", f"-I{entry.source.parent}"]
         selection = (["--device-only"] if group in ("gdn", "gr") else
-                     [f"--device-entry={name}" for name in GROUPS[group]])
+                     [f"--device-entry={name}" for name in entry.kernels()])
         if group == "elementwise":
             selection.extend(["--device-helper=f16_from_f32", "--device-helper=bf16_from_f32",
                               "--device-helper=softplus_dev"])
+            if entry.mapped_io:
+                selection.append("--device-helper=strata_spin_pause")
         if group == "hy4_embed":
             selection.append("--device-helper=fp16_bits_to_f32")
         if group in ("hy4", "hy4_embed"):
@@ -184,20 +198,27 @@ def main() -> None:
     parser.add_argument("output", type=Path)
     parser.add_argument("--include", type=Path, required=True)
     parser.add_argument("--batch-units", action="store_true")
+    parser.add_argument("--direct-ptx", action="store_true")
+    parser.add_argument("--mapped-io", action="store_true")
     parser.add_argument("--also", nargs=3, action="append", default=[],
                         metavar=("GROUP", "SOURCE", "OUTPUT"))
     args = parser.parse_args()
-    entries = [Entry(args.group, args.source, args.output)]
+    entries = [Entry(args.group, args.source, args.output, args.mapped_io)]
     for group, source, output in args.also:
         if group not in GROUPS or any(item.group == group for item in entries):
             parser.error(f"unknown or repeated group: {group}")
-        entries.append(Entry(group, Path(source), Path(output)))
+        entries.append(Entry(group, Path(source), Path(output), args.mapped_io))
+    if args.mapped_io and not any(item.group == "elementwise" for item in entries):
+        parser.error("--mapped-io requires elementwise")
     # Validate every module before publishing any of the generated wrappers.
     outputs = {}
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         modules = compile_entries(args.compiler, args.include, entries, Path(tmp), batch_units=args.batch_units)
         for entry, path in modules.items():
-            for target, text in render(entry, path.read_bytes().decode("utf8")).items():
+            products = render(entry, path.read_bytes().decode("utf8"))
+            if args.direct_ptx and entry.group in ("routing", "nonfinite"):
+                direct_launches(entry, products)
+            for target, text in products.items():
                 if target in outputs:
                     raise ValueError(f"duplicate entry output: {target}")
                 outputs[target] = text
@@ -205,9 +226,68 @@ def main() -> None:
         update(target, text)
 
 
+def validate_body(name: str, definition: str) -> None:
+    checked = re.sub(r"(?m)^[ \t]*#pragma[ \t]+unroll[ \t]*$", "", definition)
+    # The CUDA preprocessor omits the additional HIP publication fence.
+    # Keep it in the NVCC reference source and reject other conditionals.
+    checked = re.sub(
+        r"(?m)^[ \t]*#if[ \t]+defined\(__HIPCC__\)[ \t]*(?://[^\n\\]*)?\n"
+        r"[ \t]*__threadfence_system\(\);[ \t]*\n[ \t]*#endif[ \t]*$", "", checked
+    )
+    if definition.count("{") != definition.count("}") or "#" in checked:
+        raise ValueError(f"unsupported body in {name}")
+
+
+def definition_params(params: str) -> str:
+    """Keep kernel defaults on the forward declaration only."""
+    stripped = re.sub(r"\s*=\s*(?:nullptr|0)(?=\s*(?:,|$))", "", params)
+    if "=" in stripped:
+        raise ValueError("unsupported kernel default")
+    return stripped
+
+
+def direct_launches(entry: Entry, products: dict[Path, str]) -> None:
+    """Use the standalone module only for groups with no device link dependencies."""
+    output = entry.output
+    module = products[output.with_suffix(".ptx")]
+    if ".extern" in module or ')gpucc"' in module:
+        raise ValueError("expected self-contained PTX")
+    header = output.with_suffix(".cuh")
+    text = products[header]
+    source = products[output]
+    ns = f"namespace gpucc_{entry.group} {{"
+    bridge = Path(__file__).with_name("strata_direct.inl").read_text(encoding="utf8")
+    text = text.replace(ns, '#include <cuda.h>\n#include <cstdio>\n#include <cstdlib>\n'
+                        + ns + '\n' + bridge.replace("@MODULE@", module))
+    for name in entry.kernels():
+        decl = unique(rf"^extern __global__ void {name}\(([^()]*)\);", text)
+        # Only the device definition needs the aliasing qualifier. The driver
+        # receives addresses of ordinary host-side parameter slots.
+        params = re.sub(r"\b__restrict__\s*", "", decl[1])
+        names = [p.split()[-1] for p in params.split(",")]
+        if any(not n.isidentifier() for n in names):
+            raise ValueError(f"unexpected parameter in {name}")
+        addresses = ", ".join("&" + n for n in names)
+        wrapper = f"""inline void {name}(dim3 grid, dim3 block, unsigned shared_bytes,
+    cudaStream_t stream, {params}) {{
+    static const CUkernel kernel = resolve("{name}");
+    void* arguments[] = {{{addresses}}};
+    launch(kernel, grid, block, shared_bytes, stream, arguments);
+}}"""
+        text = text[:decl.start()] + wrapper + text[decl.end():]
+        # Only accept the original four-field configuration. dim3 may contain commas.
+        call = unique(rf"\b{name}\s*<<<([^<>;]+)>>>\s*\(", source)
+        if not re.fullmatch(r"(?:[^,()]|\([^()]*\)|dim3\((?:[^()]|\([^()]*\))*\))+,"
+                            r"\s*\w+,\s*0,\s*(?:\(cudaStream_t\)\s*)?\w+", call[1]):
+            raise ValueError(f"unsupported configuration for {name}")
+        source = source[:call.start()] + f"{name}({call[1]}, " + source[call.end():]
+    products[header] = text
+    products[output] = source
+
+
 def render(args: Entry, module: str) -> dict[Path, str]:
     source = args.source.read_bytes().decode("utf-8").replace("\r\n", "\n")
-    group = GROUPS[args.group]
+    group = args.kernels()
     defs = {}
     for name in group:
         signature = r"^__global__\s+void\s+(?:__launch_bounds__\(\d+\)\s+)?"
@@ -216,10 +296,7 @@ def render(args: Entry, module: str) -> dict[Path, str]:
         match = unique(signature + name + r"\(([^()]*)\)\s*\{", source)
         end = source.index("\n}", match.end()) + 2
         definition = source[match.start() : end]
-        if definition.count("{") != definition.count("}") or "#" in re.sub(
-            r"(?m)^[ \t]*#pragma[ \t]+unroll[ \t]*$", "", definition
-        ):
-            raise ValueError(f"unsupported body in {name}")
+        validate_body(name, definition)
         defs[name] = (match, end)
     originals = []
     if args.group == "hy4_embed":
@@ -253,8 +330,9 @@ def render(args: Entry, module: str) -> dict[Path, str]:
                 body = inline(f"{name}${index}", group[name], match[1], module)
                 kernels.append(spec + body + "}")
         else:
-            body = inline(name, group[name], match[1], module)
-            kernels.append(match[0] + body + "}")
+            params = definition_params(match[1])
+            body = inline(name, group[name], params, module)
+            kernels.append(match[0].replace(match[1], params, 1) + body + "}")
             declarations.append("extern " + match[0][:-1].rstrip() + ";")
         # NCX defines these in an anonymous namespace. Import only the
         # selected names into it and leave all existing launches intact.

@@ -71,6 +71,36 @@ def test_header_discovery_matches_preload(tmp_path: Path, indirect: bool) -> Non
                             env=env, capture_output=True, check=True, timeout=60)
     expected = b"headers=preload" if indirect else b"headers=literal files=3 "
     assert expected in result.stderr
+    assert any(line.startswith(b"gpucc: compiler GPU ") and b") sm_" in line and b" SMs=" in line
+               for line in result.stderr.splitlines())
     env["GPUCC_PRELOAD_ALL"] = "1"
     subprocess.run([*cmd, "-o", str(tmp_path / "all.ptx")], env=env, check=True, timeout=60)
     assert (tmp_path / "fast.ptx").read_bytes() == (tmp_path / "all.ptx").read_bytes()
+
+
+@pytest.mark.skipif(os.name != "nt" or "GPUCC_TEST_COMPILER" not in os.environ,
+                    reason="requires Windows GPUCC")
+@pytest.mark.parametrize("slots", [0, 1, 2])
+def test_sequence_output_staging(tmp_path: Path, slots: int) -> None:
+    compiler = os.environ["GPUCC_TEST_COMPILER"]
+    (tmp_path / "copy.cu").write_text(
+        '__global__ void copy(int *p) { p[threadIdx.x] = 7; }\n', encoding="ascii")
+    for name in ("one", "two"):
+        (tmp_path / f"{name}.c").write_text(f"int {name}(void) {{return 7;}}\n",
+                                            encoding="ascii")
+    (tmp_path / "out").mkdir()
+    first = ["--device-only", "copy.cu", "-o", "first.ptx"]
+    second = (["-c", "--batch-size", str(3 - slots), "--outdir", "out", "one.c", "two.c"]
+              if slots else ["--device-only", "copy.cu", "-o", "second.ptx"])
+    result = subprocess.run([compiler, *first, "--next", *second], cwd=tmp_path,
+                            env=dict(os.environ, GPUCC_TRACE="1"), capture_output=True,
+                            check=True, timeout=60)
+    capacity = 8388608 if slots else 0
+    assert f"[TRACE-STAGING] slots={slots} slot_bytes={capacity}".encode() in result.stderr
+    if not slots:
+        assert (tmp_path / "first.ptx").read_bytes() == (tmp_path / "second.ptx").read_bytes()
+        return
+    for name in ("one", "two"):
+        subprocess.run([compiler, "-c", f"{name}.c", "-o", "ref.obj"],
+                       cwd=tmp_path, check=True, timeout=60)
+        assert (tmp_path / "out" / f"{name}.obj").read_bytes() == (tmp_path / "ref.obj").read_bytes()

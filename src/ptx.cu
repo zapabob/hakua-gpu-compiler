@@ -80,15 +80,16 @@ bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, i
     static_assert(alignof(Module)==alignof(ModuleInfo) && alignof(Job)==alignof(Module));
     Buffer<char> index(count*(sizeof(Module)+sizeof(ModuleInfo)+MaxFunctions*sizeof(Job)
                               +(selections?sizeof(PtxEntries):0)));
-    auto module=reinterpret_cast<Module*>(index.data);
+    // The selection mask requires 8-byte alignment. Place selections first
+    // so odd input counts cannot misalign them after the 32-bit records.
+    static_assert(alignof(PtxEntries)>=alignof(Module));
+    auto perUnit=selections?reinterpret_cast<PtxEntries*>(index.data):nullptr;
+    auto module=reinterpret_cast<Module*>(index.data+(selections?count*sizeof(PtxEntries):0));
     auto summaries=reinterpret_cast<ModuleInfo*>(module+count);
     auto deviceJobs=reinterpret_cast<Job*>(summaries+count);
-    CUDA_CHECK(cudaMemset(index.data,0,count*(sizeof(Module)+sizeof(ModuleInfo))));
-    PtxEntries* perUnit=nullptr;
+    CUDA_CHECK(cudaMemset(module,0,count*(sizeof(Module)+sizeof(ModuleInfo))));
     unsigned slots=entries.count?entries.count:MaxFunctions;
     if (selections) {
-        static_assert(alignof(Job)>=alignof(PtxEntries));
-        perUnit=reinterpret_cast<PtxEntries*>(deviceJobs+count*MaxFunctions);
         CUDA_CHECK(cudaMemcpy(perUnit,selections,count*sizeof(PtxEntries),cudaMemcpyHostToDevice));
         slots=0;
         for (unsigned i=0;i<count;++i)

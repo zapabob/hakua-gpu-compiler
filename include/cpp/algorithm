@@ -1,6 +1,13 @@
 #ifndef GPUCC_CPP_ALGORITHM
 #define GPUCC_CPP_ALGORITHM
 namespace std {
+template<class T> T min(T a, T b) { return b<a ? b : a; }
+template<class T> T max(T a, T b) { return a<b ? b : a; }
+template<class T> T clamp(T x, T lo, T hi) {
+    if (x<lo) return lo;
+    if (hi<x) return hi;
+    return x;
+}
 template<class T> void replace(T* first, T* last, T old_value, T new_value) {
     while (first!=last) {
         if (*first==old_value) *first=new_value;

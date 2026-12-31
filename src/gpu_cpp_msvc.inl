@@ -17,7 +17,7 @@
         else if (t==Double) ch('N');
         else fail("MSVC export requires a primitive signature");
     }
-    __device__ void exportPrototype(const Function& f,unsigned start) {
+    __device__ void exportPrototype(const Function& f,unsigned start,bool definition) {
         unsigned end=result.size;
         text(") __asm__(\"?"); name(f.name); ch('@');
         if (f.ns) namespaceName(f.ns,true);
@@ -39,5 +39,5 @@
         }
         if (f.count) ch('@');
         text("Z\");\n");
-        for (unsigned i=start;i<end && ok();++i) ch(out[i]);
+        if (definition) for (unsigned i=start;i<end && ok();++i) ch(out[i]);
     }

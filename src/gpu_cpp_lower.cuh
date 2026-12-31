@@ -1513,7 +1513,16 @@ struct Parser {
         }
         unsigned signatureEnd=result.size;
         if (!owner && !f.count) text("void");
-        if (msvcExport) exportPrototype(f,signatureStart);
+        // Imports must retain their exact external names for COFF relocations.
+        // Register the signature for overload resolution without emitting a body.
+        bool imported=!owner && !specialization && !mainFn && !ce &&
+                      (msvcExport || cLink) && take(TK_SEMI);
+        if (msvcExport) exportPrototype(f,signatureStart,!imported);
+        if (imported) {
+            if (!msvcExport) text(");\n");
+            finishFunction(); nlocal=0; nconstant=saved;
+            return;
+        }
         text("){\n");
         baseReady=false;
         if (ctor) initializers(take(TK_COLON));
@@ -1645,9 +1654,10 @@ struct Parser {
             text("static "); typeText(t); text("gcpp_A"); num(nglobal);
             array(t,id,ce || ro,true);
             need(TK_SEMI,"expected ';' after array"); text(";\n");
-        } else if (record(t) || (ce && pointer(t)) || internal) fail("unsupported return type");
+        } else if (record(t) || (ce && pointer(t)) || (internal && (cLink || kind()!=TK_LPAREN)))
+            fail("unsupported return type");
         else if (take(TK_LPAREN)) {
-            if (inlined && !specialization) text("static ");
+            if (internal || (inlined && !specialization)) text("static ");
             function(t,id,ce,cLink);
         }
         else if (ce && !cLink && !specialization) constant(t,id);

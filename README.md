@@ -2,11 +2,13 @@
 
 # Hakua GPU Compiler
 
-[**Download v0.2.4 · Windows x64**](https://github.com/zapabob/hakua-gpu-compiler/releases/download/v0.2.4/gpucc-v0.2.4-win64.zip) · [SHA-256](https://github.com/zapabob/hakua-gpu-compiler/releases/download/v0.2.4/gpucc-v0.2.4-win64.zip.sha256) · [English](#english) · [日本語](#日本語) · [Quick start](#quick-start) · [Strata](docs/strata.md)
+[**Download v0.2.5 · Windows x64**](https://github.com/zapabob/hakua-gpu-compiler/releases/download/v0.2.5/gpucc-v0.2.5-win64.zip) · [SHA-256](https://github.com/zapabob/hakua-gpu-compiler/releases/download/v0.2.5/gpucc-v0.2.5-win64.zip.sha256) · [English](#english) · [日本語](#日本語) · [Quick start](#quick-start) · [Strata](docs/strata.md)
 
 ## English
 
-**Compile C, C++ and CUDA on an NVIDIA GPU.** Hakua (`gpucc`) uses CUDA cores for preprocessing, tokenisation, parsing and code generation. The host reads files, schedules work and calls the system linker.
+**Hakua uses an NVIDIA GPU to compile programmes for both CPUs and GPUs.** Give `gpucc` a C or supported C++ source file to produce x86-64 code. Give it a CUDA kernel to produce PTX, optionally packaged with a C++ launch function.
+
+CUDA cores handle preprocessing, tokenisation, parsing and code generation. The host reads files, schedules the work and invokes the system linker. [Try the examples](#quick-start).
 
 | Input | Output | Target |
 | --- | --- | --- |
@@ -14,11 +16,12 @@
 | [C++ subset](docs/cpp.md) | Native objects through the GPU C pipeline | x86-64 CPU |
 | [CUDA subset](docs/cuda.md) | PTX or a C++17 header with PTX and launch functions | SM 86 and SM 120 |
 
-### What changed in v0.2.4
+### What changed in v0.2.5
 
-- **Batch different CUDA kernels together.** Use `--next-unit` to choose kernels and helpers separately for each file. Add `--per-unit-math` to keep strict floating-point operations in one module while another uses external maths functions.
-- **Reduce preprocessing work on Windows.** GPUCC follows literal includes and falls back to directory preloading for computed includes, `#include_next` and multi-PCH jobs. Consecutive `--next` jobs can reuse GPU preprocessing state after checking the input contents.
-- **Extract kernels from headers.** Named extraction accepts `.cuh` and `.hip.h` files containing CUDA code. The optional [Strata integration](docs/strata.md) now covers eight kernel groups, including four Hy4 embedding kernels.
+- **BF16 matrix–vector products.** GPUCC now recognises the bit copy used to unpack BF16 values and the shift loop used for block reductions. Strata can compile all four BF16 GEMV kernels with GPUCC.
+- **Direct PTX launches.** The optional [Strata integration](docs/strata.md#bf16-gemv-and-direct-ptx-launches) loads routing and non-finite detection kernels through the CUDA driver. This removes two NVCC compilation steps.
+- **C++ scalar algorithms.** The bundled `<algorithm>` now offers value-returning `std::min`, `std::max` and `std::clamp` for matching scalar types.
+- **CUDA transfers.** The device compiler handles selected vector copies, conditional row transfers and mapped-memory operations. See [CUDA support](docs/cuda.md) for restrictions.
 
 ### Scope
 
@@ -28,7 +31,9 @@ Windows uses LLP64 and the Microsoft x64 calling convention. Bundled C headers a
 
 ## 日本語
 
-**Hakua（`gpucc`）は、NVIDIA GPUのCUDAコアでC・C++・CUDAをコンパイルします。** GPUが前処理、字句解析、構文解析、コード生成を担当し、ホストがファイルを読み込み、ジョブを管理してリンカーを呼び出します。
+**HakuaはNVIDIA GPU上で、CPU向けの機械語とGPU向けのPTXを生成するコンパイラです。** `gpucc` にCまたは対応範囲内のC++を渡すと、x86-64用のオブジェクトを生成します。CUDAカーネルからはPTXを生成し、必要に応じてC++の起動関数も出力できます。
+
+前処理、字句解析、構文解析、コード生成はCUDAコアが担当します。ホスト側はファイルの読み込み、ジョブ管理、システムリンカーの呼び出しを行います。[実行例](#quick-start)から試せます。
 
 | 入力 | 出力 | 実行先 |
 | --- | --- | --- |
@@ -36,11 +41,12 @@ Windows uses LLP64 and the Microsoft x64 calling convention. Bundled C headers a
 | [C++の対応範囲](docs/cpp.md) | GPU上のCコンパイラを経由して生成したオブジェクト | x86-64 CPU |
 | [CUDAの対応範囲](docs/cuda.md) | PTX、またはPTXと起動関数を含むC++17ヘッダー | SM 86・SM 120 |
 
-### v0.2.4の変更点
+### v0.2.5の変更点
 
-- **異なるCUDAカーネルをまとめて並列処理。** `--next-unit` でファイルごとにカーネルと補助関数を選べます。`--per-unit-math` を加えると、厳密な浮動小数点演算を指定したファイルと、外部数学関数を使うファイルを同じバッチで処理できます。
-- **Windowsで前処理を削減。** ファイル名を直接指定したインクルードをたどり、GPUへの転送量を抑えます。マクロ指定、`#include_next`、複数のプリコンパイル済みヘッダーを使う場合は従来の先読みを維持します。`--next` で連続実行すると、入力内容の一致を確認して前処理結果の一部を再利用します。
-- **ヘッダーからカーネルを抽出。** CUDAコードを含む `.cuh` と `.hip.h` から関数名を指定して抽出できます。[Strata連携](docs/strata.md)はHy4の埋め込み処理4カーネルを含む8グループに対応しました。
+- **BF16行列ベクトル積**。BF16のビット列を展開するコピーと、シフトで反復幅を半減するブロック内リダクションに対応しました。StrataのBF16 GEMV全4カーネルをGPUCCでコンパイルできます。
+- **PTXの直接起動**。[Strata連携](docs/strata.md#bf16-gemv-and-direct-ptx-launches)でルーティングと非有限値検出のPTXをCUDAドライバーから読み込み、NVCCのコンパイル工程を2件削減できます。
+- **C++のスカラー演算**。同じスカラー型の引数に対して、値を返す `std::min`、`std::max`、`std::clamp` を同梱の `<algorithm>` に追加しました。
+- **CUDAのデータ転送**。ベクトルコピー、条件付きの行転送、マップ済みメモリ操作の一部に対応しました。[CUDAの対応範囲](docs/cuda.md)に制約をまとめています。
 
 ### 対応範囲と制約
 
@@ -81,20 +87,19 @@ This writes `out/fp_ops.ptx` and `out/ptx_kernels.ptx`. With `--per-unit-math`, 
 
 ## Verification · 検証
 
-Windows x64, RTX 3080 and RTX 5060 Ti. **31/31 CTest and 18/18 Python tests passed.** The four-file Strata comparison below was measured during v0.2.4 development using the same compiler with two scheduling choices. Each figure is the median of seven warm runs, targeting SM 86 on both cards.
+The following checks ran on an RTX 3080 and an RTX 5060 Ti under Windows x64. Counts combine both cards. Float comparisons use the strict NVCC reference build.
 
-Windows x64でCTest 31件、Python試験18件がすべて合格しました。下表はv0.2.4の開発中にStrataの4ファイルを同じコンパイラで処理した結果です。両GPUとも出力先をSM 86に固定し、初回を除く7回の中央値を比較しました。
+Windows x64でRTX 3080とRTX 5060 Tiを使い、次の結果を得ました。件数は2枚の合計です。浮動小数点の比較には厳密演算を指定したNVCC版を使いました。
 
-| Compiler GPU | Three inputs + separate job / 3入力＋別ジョブ | Four inputs together / 4入力一括 |
-| --- | ---: | ---: |
-| RTX 3080 | 364.59 ms | 234.02 ms |
-| RTX 5060 Ti | 256.43 ms | 163.65 ms |
+| Check · 試験 | Result · 結果 |
+| --- | --- |
+| BF16 GEMV | 2,696 outputs matched bit for bit · 2,696出力がビット一致 |
+| Expert routing · エキスパート振り分け | 20 cases passed · 20ケース合格 |
+| Non-finite logits · 非有限値検出 | 1,120 flags agreed with CPU and NVCC, including CUDA Graph replay · グラフ再実行を含む1,120件がCPU版・NVCC版と一致 |
 
-[Measurement record · 測定条件](_docs/2026-12-31_Isolated_Math_Modes_Codex.md) · [Header tests · ヘッダー試験](_docs/2026-12-31_Literal_Include_Graph_Codex.md) · [Floating point · 浮動小数点](docs/cuda.md#floating-point-verification)
+**Strata still requires MSVC and NVCC.** With the options in the [test record](_docs/2027-01-01_Strata_BF16_Direct_PTX_Codex.md), the build graph for `ce989bd52` went from 213 to 210 external compiler invocations (107 MSVC, 103 NVCC). This count measures dependencies. It gives no estimate of build time or general [IEEE 754 conformance](docs/cuda.md#floating-point-verification).
 
-The timings cover GDN, GR, elementwise operations and non-finite checks only. S2 and RMSNorm tests matched the NVCC reference on both GPUs. Full IEEE 754 conformance and general NVCC equivalence remain unverified.
-
-測定対象はGDN、GR、要素ごとの演算、非有限値検出の4ファイルです。S2とRMSNormの試験では両GPUでNVCCの参照値と一致しました。IEEE 754への完全準拠や任意のコードでのNVCCとの一致は未検証です。
+**Strataのビルドには引き続きMSVCとNVCCが必要です。** [検証時の設定](_docs/2027-01-01_Strata_BF16_Direct_PTX_Codex.md)では、`ce989bd52` の外部コンパイラ呼び出しは213件から210件（MSVC 107件、NVCC 103件）に減りました。これはビルド依存関係の集計です。ビルド時間の短縮率やIEEE 754への完全準拠は未検証です。
 
 ## Build from source · ソースからビルド
 

@@ -502,23 +502,77 @@ string(REPLACE "&x,4" "&x,8" bad_copy "${bit_helper}")
 file(WRITE "${input}" "${bad_copy}")
 reject("${input}" "expected four-byte memcpy" --device-helper=bits --device-entry=pack)
 
+set(unpack_reduce [=[
+__device__ inline float unpack(uint16_t h) {
+  const uint32_t u=(uint32_t)h<<16;
+  float x;
+  std::memcpy(&x,&u,4);
+  return x;
+}
+__global__ void reduce(const uint16_t* input,float* output,int n) {
+  extern __shared__ float partial[];
+  int lane=threadIdx.x;
+  partial[lane]=unpack(input[lane]);
+  __syncthreads();
+  for(int i=n>>1;i>0;i>>=1) {
+    if(lane<i) partial[lane]+=partial[lane+i];
+    __syncthreads();
+  }
+  if(lane==0) output[0]=partial[0];
+}
+]=])
+file(WRITE "${input}" "${unpack_reduce}")
+execute_process(COMMAND "${compiler}" --device-only "${input}" -o "${ptx}"
+                COMMAND_ERROR_IS_FATAL ANY TIMEOUT 60)
+file(READ "${ptx}" result)
+if(NOT result MATCHES "shl[.]b32" OR NOT result MATCHES "shr[.]s32" OR NOT result MATCHES "bar[.]sync")
+  message(FATAL_ERROR "missing BF16 reduction operations")
+endif()
+string(REPLACE "&u,4" "&u,8" bad_unpack "${unpack_reduce}")
+file(WRITE "${input}" "${bad_unpack}")
+reject("${input}" "expected four-byte memcpy" --device-only)
+string(REPLACE "n>>1" "threadIdx.x>>1" bad_reduce "${unpack_reduce}")
+file(WRITE "${input}" "${bad_reduce}")
+reject("${input}" "barrier requires block-uniform control flow" --device-only)
+
 # Fill every selection lane, alternating kernels and helpers. Output must
 # preserve CLI order within each group even with non-monotonic source order.
 set(selection)
 set(source "")
 set(expected)
-foreach(i RANGE 7 0 -1)
+foreach(i RANGE 31 0 -1)
   list(APPEND selection --device-entry=k${i} --device-helper=h${i})
   list(APPEND expected ".entry k${i}")
   string(PREPEND source "__device__ int h${i}(int a){return a+${i};}\n__global__ void k${i}(int* a){a[0]=h${i}(a[0]);}\n")
 endforeach()
 file(WRITE "${input}" "${source}")
-execute_process(COMMAND "${compiler}" ${selection} "${input}" -o "${ptx}" RESULT_VARIABLE rc TIMEOUT 60)
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env GPUCC_TRACE=1 --
+                "${compiler}" ${selection} "${input}" -o "${ptx}"
+                RESULT_VARIABLE rc ERROR_VARIABLE trace TIMEOUT 60)
 file(READ "${ptx}" result)
-string(REGEX MATCHALL "[.]entry k[0-7]" actual "${result}")
-if(NOT rc EQUAL 0 OR NOT actual STREQUAL expected)
-  message(FATAL_ERROR "mixed helper and kernel ordering failed: ${actual}")
+string(REGEX MATCHALL "[.]entry k[0-9]+" actual "${result}")
+if(NOT rc EQUAL 0 OR NOT actual STREQUAL expected OR NOT trace MATCHES "parallel PTX signatures=64/64")
+  message(FATAL_ERROR "mixed helper and kernel ordering or trace failed: ${actual} ${trace}")
 endif()
+reject("${input}" "too many entries" ${selection} --device-entry=overflow)
+# Exercise the high mask bit in an odd-sized batch and check that the
+# selection is reset for neighbours on both sides.
+file(WRITE "before.cu" "__global__ void before(){}")
+file(WRITE "after.cu" "__global__ void after(){}")
+execute_process(COMMAND "${compiler}" --outdir wide_named --batch-size 3
+                --device-entry=before before.cu --next-unit ${selection} "${input}"
+                --next-unit --device-entry=after after.cu
+                COMMAND_ERROR_IS_FATAL ANY TIMEOUT 60)
+file(READ "wide_named/default_target.ptx" batched)
+if(NOT batched STREQUAL result)
+  message(FATAL_ERROR "64-name selection changed in mixed batch")
+endif()
+foreach(neighbour IN ITEMS before after)
+  file(READ "wide_named/${neighbour}.ptx" adjacent)
+  if(NOT adjacent MATCHES "[.]entry ${neighbour}[(]" OR adjacent MATCHES "[.]entry k[0-9]")
+    message(FATAL_ERROR "selection leaked into ${neighbour}")
+  endif()
+endforeach()
 file(APPEND "${input}" "__device__ int broken(int x,int x){return x;}")
 reject("${input}" "duplicate parameter" --device-entry=missing --device-helper=broken)
 file(WRITE "${input}" "__global__ void k(const int* x){atomicAdd(x,1);}")
@@ -536,3 +590,101 @@ file(WRITE "${input}" "__global__ void k(uint64_t* x){atomicSub(x,1ull);}")
 reject("${input}" "unsupported atomic operand")
 file(WRITE "${input}" "__device__ int a(int* p){return atomicAdd(p,1);} __device__ int b(int* p){return a(p);} __global__ void k(){int x[2];int i=b(x);}")
 reject("${input}" "local pointer passed to atomic helper")
+
+# A correct numerical result alone does not establish memory ordering.
+file(WRITE "${input}" "__global__ void k(volatile int* p){
+  *p=3; __threadfence_block(); p[1]=*p; __threadfence(); __threadfence_system();
+}")
+execute_process(COMMAND "${compiler}" --device-only "${input}" -o "${ptx}"
+                COMMAND_ERROR_IS_FATAL ANY TIMEOUT 60)
+file(READ "${ptx}" code)
+set(previous -1)
+foreach(op IN ITEMS "st.volatile.global.b32" "membar.cta;" "ld.volatile.global.b32" "membar.gl;" "membar.sys;")
+  string(FIND "${code}" "${op}" at)
+  if(at LESS_EQUAL previous)
+    message(FATAL_ERROR "missing or misplaced ${op}")
+  endif()
+  set(previous ${at})
+endforeach()
+file(WRITE "${input}" "__global__ void k(volatile int* p){int* alias=p;alias[0]=1;}")
+reject("${input}" "incompatible global pointer alias")
+file(WRITE "${input}" "__device__ int read(int* p){return *p;} __global__ void k(volatile int* p){*p=read(p);}")
+reject("${input}" "incompatible device pointer argument")
+file(WRITE "${input}" "__global__ void k(volatile int* p){atomicAdd(p,1);}")
+reject("${input}" "atomic cannot discard volatile")
+file(WRITE "${input}" "__global__ void k(volatile int value){}")
+reject("${input}" "volatile requires a global pointer")
+file(WRITE "${input}" "__device__ void pause_once(){__nanosleep(100);} __global__ void k(){int a=pause_once();}")
+reject("${input}" "void helper used as a value")
+file(WRITE "${input}" "__device__ void f(){return 1;} __global__ void k(){f();}")
+reject("${input}" "after return")
+file(WRITE "${input}" "__global__ void k(){__nanosleep(100,200);}")
+reject("${input}" "expected one nanosleep argument")
+file(WRITE "${input}" "__global__ void k(int* p=nullptr,int n){}")
+reject("${input}" "missing trailing kernel default")
+file(WRITE "${input}" "__global__ void k(int n=nullptr){}")
+reject("${input}" "expected zero or pointer nullptr default")
+file(WRITE "${input}" "__global__ void k(int n=7){}")
+reject("${input}" "expected zero or pointer nullptr default")
+file(WRITE "${input}" "__global__ void k(int n){if(n==nullptr)return;}")
+reject("${input}" "nullptr comparison requires a pointer")
+file(WRITE "${input}" "__global__ void k(){__shared__ int s=42;}")
+reject("${input}" "after shared scalar")
+foreach(body IN ITEMS
+    "if(threadIdx.x) __syncthreads()"
+    "if(p!=nullptr && threadIdx.x) __syncthreads()"
+    "if(p!=nullptr){if(threadIdx.x) __syncthreads();}"
+    "if(threadIdx.x){if(p!=nullptr) __syncthreads();}"
+    "p+=threadIdx.x; if(p!=nullptr) __syncthreads()"
+    "while(p!=nullptr) __syncthreads()"
+    "if(threadIdx.x)return; __syncthreads()")
+  file(WRITE "${input}" "__global__ void k(int* p){${body};}")
+  reject("${input}" "barrier requires block-uniform control flow")
+endforeach()
+file(WRITE "${input}" "__global__ void k(float4* x,int4* y){x[0]=y[0];}")
+reject("${input}" "incompatible vector source")
+file(WRITE "${input}" "__global__ void k(float4* x,int4* y){x[0]=const_cast<const float4*>(y)[0];}")
+reject("${input}" "incompatible vector source")
+file(WRITE "${input}" "__global__ void k(float4* x){float f=x[0];}")
+reject("${input}" "expected scalar expression")
+file(WRITE "${input}" "__global__ void k(float4* x){x[0]=make_float4(1,2,3);}")
+reject("${input}" "expected four vector components")
+file(WRITE "${input}" "__global__ void k(float4* x){float4 v=x[0];float f=v.q;}")
+reject("${input}" "expected vector component")
+file(WRITE "${input}" "__global__ void k(const int* p){*(volatile int*)p=1;}")
+reject("${input}" "pointer cast must preserve element type and qualifiers")
+file(WRITE "${input}" "__global__ void k(volatile int* p){int x=*(int*)p;}")
+reject("${input}" "pointer cast must preserve element type and qualifiers")
+file(WRITE "${input}" "__global__ void k(float* p){*(volatile int*)p=1;}")
+reject("${input}" "pointer cast must preserve element type and qualifiers")
+file(WRITE "${input}" "__global__ void k(int* p){*(const int*)p+=1;}")
+reject("${input}" "assignment through a const-qualified name")
+file(WRITE "${input}" "__global__ void k(unsigned* p){
+  *(volatile unsigned*)p=*(unsigned volatile*)p+1u;
+  *p+=3u;
+}")
+execute_process(COMMAND "${compiler}" --device-only "${input}" -o "${ptx}"
+                COMMAND_ERROR_IS_FATAL ANY TIMEOUT 60)
+file(READ "${ptx}" code)
+foreach(op IN ITEMS "ld.volatile.global.b32" "st.volatile.global.b32" "ld.global.b32" "st.global.b32")
+  string(FIND "${code}" "${op}" at)
+  if(at LESS 0)
+    message(FATAL_ERROR "missing ${op} for cast or compound dereference")
+  endif()
+endforeach()
+file(WRITE "${input}" "__global__ void k(int* p){__threadfence_system(1);}")
+reject("${input}" "expected '\\)'")
+file(WRITE "${input}" "__global__ void k(int* p){p[0]=std::min(1,2.0f);}")
+reject("${input}" "matching scalar types")
+foreach(body IN ITEMS
+    "n=threadIdx.x; for(int i=n/2;i>0;i>>=1){__syncthreads();}"
+    "for(int i=n/2;i>0;i>>=1){i=threadIdx.x;__syncthreads();}"
+    "const int row=threadIdx.x; if(row>=n)return; __syncthreads()"
+    "const int row=blockIdx.x; n=threadIdx.x; if(row>=n)return; __syncthreads()")
+  file(WRITE "${input}" "__global__ void k(int n){${body};}")
+  reject("${input}" "barrier requires block-uniform control flow")
+endforeach()
+file(WRITE "${input}" "__global__ void k(float* p){const uint2 x=*reinterpret_cast<const uint2*>(p);}")
+reject("${input}" "expected nonvolatile uint16_t pointer")
+file(WRITE "${input}" "__global__ void k(unsigned* p){const int8_t* x=reinterpret_cast<const int8_t*>(p);}")
+reject("${input}" "incompatible global pointer alias")

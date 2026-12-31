@@ -2,12 +2,14 @@
 #include "compiler_api.hpp"
 
 struct PtxEntries {
-    unsigned count, helperMask;
+    static constexpr unsigned Capacity=64;
+    unsigned long long helperMask;
+    unsigned count;
     bool externalMath;
     bool strict;
     bool nvccLiterals;
     bool contract;
-    char names[16][96];
+    char names[Capacity][96];
 };
 
 // One wave of preprocessed CUDA translation units, optional self-contained C++ launch header.

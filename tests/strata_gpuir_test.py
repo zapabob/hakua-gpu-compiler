@@ -41,6 +41,26 @@ class StagingTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             tool.stage(self.build, self.run_dir, "120", None, None)
 
+    @mock.patch.object(tool, "verify")
+    def test_geometry_requires_exact_pair_and_separate_manifest(self, verify):
+        self.stage()
+        stable = self.manifest.read_bytes()
+        log = self.arch / "build.log"
+        pair = "GPUIR CUDA selected=ggml_type_geometry\n" + log.read_text().replace("leaves=1", "leaves=2")
+        for bad in (log.read_text(), pair.replace("geometry", "other"),
+                    pair.replace("leaves=2", "leaves=1"), pair + "GPUIR CUDA selected=scalar_bytes\n"):
+            log.write_text(bad)
+            with self.assertRaisesRegex(ValueError, "missing successful"):
+                tool.stage(self.build, self.run_dir, "120", None, None, geometry=True)
+        log.write_text(pair)
+        with self.assertRaisesRegex(ValueError, "missing successful"):
+            self.stage()
+        with contextlib.redirect_stdout(io.StringIO()):
+            tool.stage(self.build, self.run_dir, "120", None, None, geometry=True)
+        manifest = self.build / "gpuir-sm120-geometry/helper.json"
+        self.assertEqual(json.loads(manifest.read_bytes())["functions"], ["ggml_type_geometry", "scalar_bytes"])
+        self.assertEqual(self.manifest.read_bytes(), stable)
+
     def test_bad_evidence(self):
         for name, text, diagnostic in [
                 ("src/lib.rs", "changed", "source mismatch"),
