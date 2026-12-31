@@ -5815,14 +5815,18 @@ void gpu_run_backend_arch_d(
     uint32_t parse_wps = 24u;
     if (const char* wps_env = getenv("GPUCC_PARSE_WPS")) {
         int v = atoi(wps_env);
-        if (v >= 2 && v <= 24) parse_wps = (uint32_t)v;
+        if (v >= 2 && v <= 32) parse_wps = (uint32_t)v;
     }
+    bool full_cores = (getenv("GPUCC_FULL_CORES") != nullptr);
+    if (full_cores && !getenv("GPUCC_PARSE_WPS") && parse_wps < 24) parse_wps = 24;
     // Spread short queues across SMs before packing more lanes per warp.
-    uint32_t parse_lpw = total_funcs>=sm_cnt*24u ? 4u : total_funcs>=sm_cnt*4u ? 2u : 1u;
+    uint32_t parse_lpw = full_cores
+        ? (total_funcs>=sm_cnt*16u ? 16u : total_funcs>=sm_cnt*4u ? 8u : total_funcs>=sm_cnt ? 4u : 2u)
+        : (total_funcs>=sm_cnt*24u ? 4u : total_funcs>=sm_cnt*4u ? 2u : 1u);
     bool explicit_lpw=false;
     if (const char* lpw_env = getenv("GPUCC_PARSE_LPW")) {
         int v = atoi(lpw_env);
-        if (v >= 1 && v <= 8) { parse_lpw = (uint32_t)v; explicit_lpw=true; }
+        if (v >= 1 && v <= 32) { parse_lpw = (uint32_t)v; explicit_lpw=true; }
     }
     constexpr size_t lane_bytes=sizeof(ParseLane<true,true>)>sizeof(ParseLane<false,false>)
         ? sizeof(ParseLane<true,true>) : sizeof(ParseLane<false,false>);
@@ -5832,7 +5836,7 @@ void gpu_run_backend_arch_d(
     // the timed kernel sequence serialized the device on large inputs.
     size_t free_bytes=0, device_bytes=0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes,&device_bytes));
-    size_t budget=P.scratches.cap+free_bytes/3;
+    size_t budget=P.scratches.cap + (full_cores ? (free_bytes*2)/3 : free_bytes/3);
     size_t worker_limit=budget/sizeof(FuncScratch);
     if (const char* cap=getenv("GPUCC_PARSE_MAX_WORKERS")) {
         char* end=nullptr;

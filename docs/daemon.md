@@ -75,4 +75,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-GpuccDaemonS
 .\build-win\unit-wave\gpucc.exe --p2p-info
 .\build-win\unit-wave\gpucc.exe --p2p-test
 .\build-win\unit-wave\gpucc.exe --multi-gpu --profile -c tests\win64_min.c -o a.obj --next --cxx-backend=gpu -c tests\cpp_subset.cpp -o b.obj --next --device-entry=reverse_blocks -arch=sm_120 tests\ptx_kernels.cu -o c.ptx
+
+# Resident heterogeneous multi-GPU SLI daemon cluster (zero-context-init warm fan-out across all GPUs)
+.\build-win\unit-wave\gpucc.exe --multi-gpu --client --profile -c tests\win64_min.c -o a.obj --next --cxx-backend=gpu -c tests\cpp_subset.cpp -o b.obj --next --device-entry=reverse_blocks -arch=sm_86 tests\ptx_kernels.cu -o c.ptx
+.\build-win\unit-wave\gpucc.exe --multi-gpu --daemon-stop
 ```

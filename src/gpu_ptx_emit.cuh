@@ -8,11 +8,14 @@ namespace gpucc_ptx {
 constexpr unsigned MaxFunctions = PtxEntries::Capacity, MaxArgs = 16, MaxVars = 64;
 static_assert(MaxFunctions<=64);
 constexpr unsigned SliceBytes = 65536, MaxRegisters = 512;
-enum Type : unsigned char { Void, Int, UInt, Float, Double, Stream, Dim, I64, U64, U8, U16, Half, BFloat, Float4, Int4, UInt4, I8 };
+enum Type : unsigned char { Void, Int, UInt, Float, Double, Stream, Dim, I64, U64, U8, U16, Half, BFloat, Float4, Int4, UInt4, Float2, Int2, UInt2, I8 };
 __device__ inline bool vector4(Type t) { return t==Float4 || t==Int4 || t==UInt4; }
+__device__ inline bool vector2(Type t) { return t==Float2 || t==Int2 || t==UInt2; }
+__device__ inline bool vectorN(Type t) { return vector4(t) || vector2(t); }
+__device__ inline unsigned vecLanes(Type t) { return vector4(t)?4u:vector2(t)?2u:1u; }
 __device__ inline bool wide(Type t) { return t==I64 || t==U64 || t==Double; }
 __device__ inline bool floating(Type t) { return t==Float || t==Double; }
-__device__ inline unsigned width(Type t) { return vector4(t)?16:wide(t)?8:(t==U8 || t==I8)?1:t>=U16?2:4; }
+__device__ inline unsigned width(Type t) { return vector4(t)?16:(wide(t) || vector2(t))?8:(t==U8 || t==I8)?1:t>=U16?2:4; }
 enum Space : unsigned char { Scalar, Global, Shared, Local, SharedScalar, WordPair, PackedHalves };
 enum Role : unsigned char { Kernel, Helper, Launcher };
 
@@ -107,6 +110,9 @@ struct Cursor {
         if (match("float4")) return Float4;
         if (match("int4")) return Int4;
         if (match("uint4")) return UInt4;
+        if (match("float2")) return Float2;
+        if (match("int2")) return Int2;
+        if (match("uint2")) return UInt2;
         if (take(TK_LONG)) {
             require(TK_LONG,"expected long long");
             take(TK_INT_KW);
@@ -457,7 +463,7 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
         c.signature(f);
         if (!c.ok()) return;
         for (unsigned j=0;j<f.argc;++j)
-            if (!deviceOnly && f.args[j].type>=U8 && !vector4(f.args[j].type))
+            if (!deviceOnly && f.args[j].type>=U8 && !vectorN(f.args[j].type))
                 c.fail("extended parameters require --device-only");
         for (unsigned i=0;i<m->count;++i)
             if (c.same(f.name,m->functions[i].name)) c.fail("duplicate function definition");
@@ -959,6 +965,43 @@ struct Emitter : Cursor {
             unsigned r=fresh();
             write("cvt.u32.u16 "); reg(r); write(", %h0;\n");
             return {bf?BFloat:Half,r};
+        }
+        if (word(id,"fabsf") || word(id,"fabs") || word(id,"floorf") || word(id,"floor") ||
+            word(id,"ceilf") || word(id,"ceil") || word(id,"truncf") || word(id,"trunc") ||
+            word(id,"rintf") || word(id,"rint")) {
+            bool dbl=word(id,"fabs") || word(id,"floor") || word(id,"ceil") || word(id,"trunc") || word(id,"rint");
+            Type t=dbl?Double:Float;
+            Value a=convert(expression(0,depth+1),t);
+            require(TK_RPAREN,"expected end of math intrinsic");
+            unsigned r=fresh();
+            if (word(id,"fabsf") || word(id,"fabs")) write(dbl?"abs.f64 ":"abs.f32 ");
+            else if (word(id,"floorf") || word(id,"floor")) write(dbl?"cvt.rmi.f64.f64 ":"cvt.rmi.f32.f32 ");
+            else if (word(id,"ceilf") || word(id,"ceil")) write(dbl?"cvt.rpi.f64.f64 ":"cvt.rpi.f32.f32 ");
+            else if (word(id,"truncf") || word(id,"trunc")) write(dbl?"cvt.rzi.f64.f64 ":"cvt.rzi.f32.f32 ");
+            else write(dbl?"cvt.rni.f64.f64 ":"cvt.rni.f32.f32 ");
+            reg(r,bank(t)); comma(a.reg,t); finish();
+            return {t,r};
+        }
+        if (word(id,"copysignf") || word(id,"copysign")) {
+            bool dbl=word(id,"copysign");
+            Type t=dbl?Double:Float;
+            Value mag=convert(expression(0,depth+1),t);
+            require(TK_COMMA,"expected second copysign argument");
+            Value sgn=convert(expression(0,depth+1),t);
+            require(TK_RPAREN,"expected end of copysign");
+            unsigned r=fresh();
+            // PTX copysign d, a, b copies sign from a and magnitude from b.
+            write(dbl?"copysign.f64 ":"copysign.f32 ");
+            reg(r,bank(t)); comma(sgn.reg,t); comma(mag.reg,t); finish();
+            return {t,r};
+        }
+        if (word(id,"abs")) {
+            Value a=expression(0,depth+1);
+            require(TK_RPAREN,"expected end of abs");
+            if (a.type!=Int && a.type!=I64) { fail("abs requires signed integer"); return {}; }
+            unsigned r=fresh();
+            write(a.type==I64?"abs.s64 ":"abs.s32 "); reg(r,bank(a.type)); comma(a.reg,a.type); finish();
+            return {a.type,r};
         }
         if (word(id,"__fadd_rn") || word(id,"__fmul_rn") || word(id,"__fsub_rn") || word(id,"__fdiv_rn")) {
             Value a=convert(expression(0,depth+1),Float);
@@ -1490,9 +1533,10 @@ struct Emitter : Cursor {
         if (take(TK_DOT)) {
             for (unsigned j=scopeBase;j<nvars;++j) {
                 const Variable& v=vars[j];
-                if (v.decl.space!=Scalar || !vector4(v.decl.type) || !same(id,v.decl.name)) continue;
+                if (v.decl.space!=Scalar || !vectorN(v.decl.type) || !same(id,v.decl.name)) continue;
+                unsigned maxL=vecLanes(v.decl.type);
                 unsigned lane=match("x")?0:match("y")?1:match("z")?2:match("w")?3:4;
-                if (lane==4) fail("expected vector component x, y, z or w");
+                if (lane>=maxL) fail(maxL==2?"expected vector component x or y":"expected vector component x, y, z or w");
                 return {component(v.decl.type),v.reg+lane};
             }
             return special(id);
@@ -1514,7 +1558,7 @@ struct Emitter : Cursor {
             unsigned r=fresh();
             hostLet(r); ch('a'); number(v->reg); return hostEnd(r);
         }
-        if (v->decl.space==Scalar && vector4(v->decl.type)) { fail("expected scalar expression"); return {}; }
+        if (v->decl.space==Scalar && vectorN(v->decl.type)) { fail("expected scalar expression"); return {}; }
         if (v->decl.space==WordPair || v->decl.space==PackedHalves) { fail("expected packed component"); return {}; }
         if (v->decl.space==Scalar) return {v->decl.type==U16 || v->decl.type==U8?Int:v->decl.type,v->reg};
         if (v->decl.space==SharedScalar) return load_element(v,v->reg);
@@ -1529,11 +1573,12 @@ struct Emitter : Cursor {
         else if (d.space==Shared || d.space==SharedScalar) write(".shared");
         else if (fn->role!=Helper) write(".global");
         if (vector4(d.type)) write(".v4.b32 ");
+        else if (vector2(d.type)) write(".v2.b32 ");
         else if (d.space==Global && d.type>=U8) write(d.type==I8?".s8 ":d.type==U8?".u8 ":".u16 ");
         else write(wide(d.type)?".b64 ":".b32 ");
     }
     __device__ Value load_element(const Variable* v, unsigned ptr) {
-        if (vector4(v->decl.type)) { fail("expected scalar expression"); return {}; }
+        if (vectorN(v->decl.type)) { fail("expected scalar expression"); return {}; }
         unsigned r=fresh();
         memory_op(v->decl,false);
         reg(r,bank(v->decl.type)); write(", ["); reg(ptr,'d'); write("];\n");
@@ -1751,18 +1796,19 @@ struct Emitter : Cursor {
         }
         bool readonly=false, isVolatile=false;
         qualifiers(readonly,isVolatile);
-        if (!shared && readonly && !isVolatile && (word(pos,"uint2") || word(pos,"__half2"))) {
+        if (!shared && readonly && !isVolatile &&
+            (word(pos,"__half2") || (word(pos,"uint2") && pos+3<end && ts.d_kind[pos+2]==TK_ASSIGN && ts.d_kind[pos+3]==TK_STAR))) {
             packed_declaration(depth); return;
         }
         Type t=match("int8_t")?I8:type();
         qualifiers(readonly,isVolatile);
         bool pointer=take(TK_STAR);
         if (isVolatile && !pointer) { fail("volatile requires a global pointer"); return; }
-        if (t==Void || (shared && (pointer || t>=U8)) || (t>=U8 && t!=U16 && !pointer && !vector4(t) && !(t==U8 && readonly)))
+        if (t==Void || (shared && (pointer || t>=U8)) || (t>=U8 && t!=U16 && !pointer && !vectorN(t) && !(t==U8 && readonly)))
             fail("unsupported variable type");
         unsigned id=identifier();
         if (!ok()) return;
-        if (vector4(t) && !pointer) {
+        if (vectorN(t) && !pointer) {
             require(TK_ASSIGN,"vector declaration requires initialization");
             unsigned value=vector_source(t,depth);
             require(TK_SEMI,"expected ';' after vector declaration");
@@ -1856,19 +1902,25 @@ struct Emitter : Cursor {
         }
         require(TK_SEMI,"expected ';' after declaration");
     }
-    __device__ Type component(Type t) { return t==Float4?Float:t==Int4?Int:UInt; }
-    __device__ void vector_regs(unsigned r) {
-        ch('{'); reg(r); comma(r+1); comma(r+2); comma(r+3); ch('}');
+    __device__ Type component(Type t) { return (t==Float4 || t==Float2)?Float:(t==Int4 || t==Int2)?Int:UInt; }
+    __device__ void vector_regs(unsigned r, unsigned lanes=4) {
+        ch('{'); reg(r);
+        for (unsigned i=1;i<lanes;++i) comma(r+i);
+        ch('}');
     }
     // Allocate the entire result before evaluating indices or components.
     // This preserves the old lanes in v = make_float4(v.w,...,v.x).
     __device__ unsigned vector_source(Type t,unsigned depth) {
+        unsigned lanes=vecLanes(t);
         unsigned r=fresh();
-        for (unsigned i=1;i<4;++i) fresh();
-        if (match(t==Float4?"make_float4":t==Int4?"make_int4":"make_uint4")) {
+        for (unsigned i=1;i<lanes;++i) fresh();
+        const char* ctorName =
+            t==Float4?"make_float4":t==Int4?"make_int4":t==UInt4?"make_uint4":
+            t==Float2?"make_float2":t==Int2?"make_int2":"make_uint2";
+        if (match(ctorName)) {
             require(TK_LPAREN,"expected vector constructor");
-            for (unsigned i=0;i<4 && ok();++i) {
-                if (i) require(TK_COMMA,"expected four vector components");
+            for (unsigned i=0;i<lanes && ok();++i) {
+                if (i) require(TK_COMMA,lanes==4?"expected four vector components":"expected two vector components");
                 move(r+i,convert(expression(0,depth+1),component(t)));
             }
             require(TK_RPAREN,"expected end of vector constructor");
@@ -1889,7 +1941,7 @@ struct Emitter : Cursor {
         auto* v=lookup(id);
         if (!v || v->decl.type!=t) { fail("incompatible vector source"); return r; }
         if (!cast && v->decl.space==Scalar) {
-            for (unsigned i=0;i<4;++i) move(r+i,{component(t),v->reg+i});
+            for (unsigned i=0;i<lanes;++i) move(r+i,{component(t),v->reg+i});
             return r;
         }
         if (v->decl.space!=Global) { fail("expected global vector pointer"); return r; }
@@ -1899,7 +1951,7 @@ struct Emitter : Cursor {
             access.isVolatile=isVolatile;
         }
         unsigned ptr=address(*v,depth);
-        memory_op(access,false); vector_regs(r); write(", ["); reg(ptr,'d'); write("];\n");
+        memory_op(access,false); vector_regs(r,lanes); write(", ["); reg(ptr,'d'); write("];\n");
         return r;
     }
     __device__ void assignment(unsigned depth) {
@@ -1953,11 +2005,14 @@ struct Emitter : Cursor {
                 Value ns=convert(expression(0,depth+1),UInt);
                 require(TK_RPAREN,"expected one nanosleep argument");
                 write("nanosleep.u32 "); reg(ns.reg); finish();
-            } else if (word(id,"__gpucc_mma_m16n8k16_f16") || word(id,"__gpucc_mma_m16n8k16_f32")) {
+            } else if (word(id,"__gpucc_mma_m16n8k16_f16") || word(id,"__gpucc_mma_m16n8k16_f32") ||
+                       word(id,"__gpucc_mma_m16n8k16_bf16") || word(id,"__gpucc_mma_m16n8k8_tf32")) {
                 // Warp-synchronous Tensor Core MMA (SM 80+ / SM 86 / SM 120).
                 // On Ampere RTX 30 series (SM 86), FP16 accumulate unlocks full 2x Tensor Core throughput.
-                if (module->sm<80) { fail("Tensor Core mma.sync m16n8k16 requires sm_80 or newer"); return; }
+                if (module->sm<80) { fail("Tensor Core mma.sync requires sm_80 or newer"); return; }
                 bool isF16=word(id,"__gpucc_mma_m16n8k16_f16");
+                bool isBF16=word(id,"__gpucc_mma_m16n8k16_bf16");
+                bool isTF32=word(id,"__gpucc_mma_m16n8k8_tf32");
                 unsigned dstId=identifier();
                 if (!ok()) return;
                 Variable* dst=lookup(dstId);
@@ -1968,11 +2023,11 @@ struct Emitter : Cursor {
                 unsigned a[4], b[2], c[4];
                 for (unsigned i=0;i<4;++i) {
                     require(TK_COMMA,"expected mma A operand");
-                    a[i]=convert(expression(0,depth+1),UInt).reg;
+                    a[i]=convert(expression(0,depth+1),isTF32?Float:UInt).reg;
                 }
                 for (unsigned i=0;i<2;++i) {
                     require(TK_COMMA,"expected mma B operand");
-                    b[i]=convert(expression(0,depth+1),UInt).reg;
+                    b[i]=convert(expression(0,depth+1),isTF32?Float:UInt).reg;
                 }
                 unsigned nc=isF16?2u:4u;
                 for (unsigned i=0;i<nc;++i) {
@@ -1982,8 +2037,10 @@ struct Emitter : Cursor {
                 require(TK_RPAREN,"expected ')' after mma arguments");
                 unsigned d[4];
                 for (unsigned i=0;i<nc;++i) d[i]=fresh();
-                write(isF16 ? "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {"
-                            : "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {");
+                write(isF16  ? "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {"
+                    : isBF16 ? "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {"
+                    : isTF32 ? "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {"
+                             : "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {");
                 for (unsigned i=0;i<nc;++i) { if (i) write(", "); reg(d[i]); }
                 write("}, {");
                 for (unsigned i=0;i<4;++i) { if (i) write(", "); reg(a[i]); }
@@ -2020,14 +2077,15 @@ struct Emitter : Cursor {
         }
         if (v->decl.readonly) fail("assignment through a const-qualified name");
         unsigned ptr=v->decl.space==Scalar ? 0 : (deref || v->decl.space==SharedScalar)?v->reg:address(*v,depth);
-        if (vector4(v->decl.type)) {
+        if (vectorN(v->decl.type)) {
+            unsigned lanes=vecLanes(v->decl.type);
             require(TK_ASSIGN,"expected vector assignment");
             unsigned src=vector_source(v->decl.type,depth);
             require(TK_SEMI,"expected ';' after vector assignment");
             if (v->decl.space==Scalar) {
-                for (unsigned i=0;i<4;++i) move(v->reg+i,{component(v->decl.type),src+i});
+                for (unsigned i=0;i<lanes;++i) move(v->reg+i,{component(v->decl.type),src+i});
             } else {
-                memory_op(v->decl,true); ch('['); reg(ptr,'d'); write("], "); vector_regs(src); finish();
+                memory_op(v->decl,true); ch('['); reg(ptr,'d'); write("], "); vector_regs(src,lanes); finish();
             }
             return;
         }
@@ -2322,7 +2380,7 @@ struct Emitter : Cursor {
             unsigned id=identifier();
             if (!ok()) return;
             Variable* v=lookup(id);
-            if (!v || v->decl.space!=Scalar || v->decl.readonly || floating(v->decl.type) || vector4(v->decl.type)) {
+            if (!v || v->decl.space!=Scalar || v->decl.readonly || floating(v->decl.type) || vectorN(v->decl.type)) {
                 fail("expected writable integer"); return;
             }
             require(TK_SEMI,"expected ';'");
@@ -2383,6 +2441,7 @@ struct Emitter : Cursor {
         } else if (kind()==TK_CONST || kind()==TK_VOLATILE || kind()==TK_INT_KW || kind()==TK_FLOAT_KW || kind()==TK_DOUBLE ||
                    kind()==TK_LONG || word(pos,"int32_t") || word(pos,"std") || word(pos,"size_t") || word(pos,"int64_t") || word(pos,"uint64_t") || word(pos,"uint32_t") ||
                    word(pos,"float4") || word(pos,"int4") || word(pos,"uint4") ||
+                   word(pos,"float2") || word(pos,"int2") || word(pos,"uint2") ||
                    word(pos,"uint8_t") || word(pos,"uint16_t") || kind()==TK_EXTERN || kind()==TK_UNSIGNED || word(pos,"__shared__")) declaration(depth);
         else assignment(depth);
     }

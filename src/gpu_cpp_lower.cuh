@@ -46,7 +46,7 @@ struct Function {
     Var params[Args];
 };
 struct Constant { unsigned ns,name,type; uint64_t value; };
-enum Op { DynamicCast, Identity, Self, ImplicitCopy, LiveIndex, BaseObject, CurrentElement, Temporary, StringLiteral, Library, FunctionName, FunctionAddress, Invoke, Literal, Global, Local, Member, Call, Convert, Address, Deref, Index, Prefix, Postfix, Negate, Not, Complement, Binary, Conditional };
+enum Op { DynamicCast, Identity, Self, ImplicitCopy, LiveIndex, BaseObject, CurrentElement, Temporary, StringLiteral, Library, FunctionName, FunctionAddress, LambdaRef, Invoke, Literal, Global, Local, Member, Call, Convert, Address, Deref, Index, Prefix, Postfix, Negate, Not, Complement, Binary, Conditional };
 struct Node {
     Op op;
     unsigned type, left, right, args[Args];
@@ -90,6 +90,13 @@ struct Parser {
         if (e.scope) { ch('N'); namespaceName(e.scope); }
         ch('E'); name(e.name,true);
     }
+    struct LambdaDef {
+        unsigned bodyStart, bodyEnd, retType, count, ns;
+        Var params[Args];
+    };
+    static constexpr unsigned LambdaLimit=16;
+    LambdaDef lambdas[LambdaLimit];
+    unsigned nlambda;
     unsigned ncb, nalias, helpers[Record], sums[Record];
     unsigned loopBase[MaxDepth+1], jumpBase[MaxDepth+1];
     bool heap, pairs, objectHeap, staticGuards;
@@ -593,6 +600,7 @@ struct Parser {
         return node(prefix?Prefix:Postfix,a.type,op,x);
     }
     __device__ unsigned primary(unsigned depth) {
+        if (kind()==TK_LBRACK) return lambda(depth);
         if (kind()==TK_INC || kind()==TK_DEC) {
             unsigned op=++pos;
             return increment(expression(UnaryPrec,depth+1),op,true);
@@ -974,6 +982,7 @@ struct Parser {
         case Library: emitLibrary(n,depth); break;
         case FunctionName: fail("function needs a target signature"); break;
         case FunctionAddress: symbol(funcs[n.value]); break;
+        case LambdaRef: text("gcpp_L"); num(n.value); break;
         case Invoke:
             ch('('); emit(n.left,depth+1); text(")(");
             for (unsigned i=0;i<n.value;++i) {
@@ -1631,7 +1640,7 @@ struct Parser {
         unsigned first=specialization&255, second=specialization>>8;
         if (!preparedCount || first<Int || first>Double || !paramName ||
             (paramSecond ? second<Int || second>Double : second!=0) ||
-            owner || nrecord || nconstant || nalias || nglobal || ncb ||
+            owner || nrecord || nconstant || nalias || nglobal || ncb || nlambda ||
             nnodes || exceptions || heap || pairs) return false;
         unsigned i=preparedBase+(first-Int)+(second ? (second-Int)*ScalarTypes : 0);
         if (i>=preparedCount) return false;
@@ -2033,6 +2042,97 @@ struct Parser {
         else if (ce && !cLink && !specialization) constant(t,id);
         else fail("expected function definition");
     }
+    __device__ __noinline__ unsigned lambda(unsigned depth) {
+        need(TK_LBRACK,"expected '['");
+        if (!take(TK_RBRACK)) { fail("only non-capturing lambdas [] are supported"); return 0; }
+        if (nlambda>=LambdaLimit) { fail("lambda limit exceeded"); return 0; }
+        LambdaDef L{};
+        L.ns=ns;
+        if (take(TK_LPAREN)) {
+            if (!take(TK_RPAREN)) {
+                do {
+                    if (L.count==Args) { fail("too many lambda parameters"); return 0; }
+                    bool ro=take(TK_CONST);
+                    unsigned t=scalar();
+                    if (!t) t=lookupRecord();
+                    t=stars(t,ro);
+                    if (!numeric(t) && !scoped(t) && !pointer(t)) { fail("unsupported lambda parameter type"); return 0; }
+                    unsigned pname=ident();
+                    L.params[L.count++]={pname,t,false,ro};
+                } while (take(TK_COMMA));
+                need(TK_RPAREN,"expected ')' after lambda parameters");
+            }
+        }
+        bool hasExplicitRet=false;
+        if (take(TK_ARROW)) {
+            hasExplicitRet=true;
+            bool ro=take(TK_CONST);
+            unsigned rt=take(TK_VOID)?Void:scalar();
+            rt=stars(rt,ro);
+            if (!rt && !word(pos,"void")) { fail("unsupported lambda return type"); return 0; }
+            L.retType=rt;
+        }
+        if (kind()!=TK_LBRACE) { fail("expected '{' for lambda body"); return 0; }
+        unsigned open=pos;
+        unsigned close=(ts.d_match && open<ts.total_tokens) ? ts.d_match[open] : 0;
+        if (close<=open || close>=ts.total_tokens) { fail("unterminated lambda body"); return 0; }
+        L.bodyStart=open;
+        L.bodyEnd=close;
+        if (!hasExplicitRet) {
+            // Infer return type from first return statement in lambda body.
+            unsigned retTok=0;
+            for (unsigned j=open+1;j<close;++j) {
+                if (ts.d_kind[j]==TK_RETURN) { retTok=j; break; }
+            }
+            if (!retTok || retTok+1>=close || ts.d_kind[retTok+1]==TK_SEMI) {
+                L.retType=Void;
+            } else {
+                unsigned savedPos=pos, savedLocal=nlocal, savedNodes=nnodes, savedBase=scopeBase;
+                pos=retTok+1;
+                nlocal=0; scopeBase=0;
+                for (unsigned i=0;i<L.count;++i) locals[nlocal++]=L.params[i];
+                unsigned rx=expression(0,depth+1);
+                L.retType=ok()?nodes[rx].type:Void;
+                pos=savedPos; nlocal=savedLocal; nnodes=savedNodes; scopeBase=savedBase;
+            }
+        }
+        pos=close+1;
+        Signature sig{};
+        sig.result=L.retType;
+        sig.count=L.count;
+        for (unsigned i=0;i<L.count;++i) sig.args[i]=L.params[i].type;
+        unsigned cbType=intern(sig);
+        unsigned lid=nlambda++;
+        lambdas[lid]=L;
+        return node(LambdaRef,cbType,lid);
+    }
+    __device__ __noinline__ void emitLambdas() {
+        for (unsigned i=0;i<nlambda && ok();++i) {
+            const LambdaDef& L=lambdas[i];
+            if (nfunc>=Functions) { fail("function table exhausted by lambda"); return; }
+            Function& f=funcs[nfunc];
+            f=Function{};
+            f.type=L.retType;
+            f.count=L.count;
+            f.noThrow=true;
+            f.internal=true;
+            for (unsigned j=0;j<L.count;++j) f.params[j]=L.params[j];
+            text("static "); typeText(L.retType); text("gcpp_L"); num(i); ch('(');
+            if (!L.count) text("void");
+            for (unsigned j=0;j<L.count;++j) {
+                if (j) ch(',');
+                typeText(L.params[j].type); ch('v'); num(j);
+            }
+            text("){\n");
+            unsigned savedNs=ns, savedOwner=owner, savedLocal=nlocal, savedNodes=nnodes, savedBase=scopeBase;
+            ns=L.ns; owner=0; nlocal=0; nnodes=0; scopeBase=0;
+            for (unsigned j=0;j<L.count;++j) locals[nlocal++]=L.params[j];
+            pos=L.bodyStart+1;
+            while (ok() && pos<L.bodyEnd) statement(0);
+            text("}\n");
+            ns=savedNs; owner=savedOwner; nlocal=savedLocal; nnodes=savedNodes; scopeBase=savedBase;
+        }
+    }
     __device__ void run() {
         while (ok() && kind()!=TK_EOF) {
             if (take(TK_SEMI)) continue;
@@ -2063,6 +2163,7 @@ struct Parser {
         if (!nfunc) fail("expected function definitions");
         if (ok()) emitCasts();
         if (ok()) emitDispatch();
+        if (ok()) emitLambdas();
         if (ok() && exceptions) exceptionCleanup();
         // Keep the TU separator at the end of the body after prefix rotation.
         ch('\0');
@@ -2140,11 +2241,17 @@ static __global__ void split_functions(TokenStreamSoA ts,const TuDesc* tus,const
 
 static __global__ void lower(TokenStreamSoA ts,const TuDesc* tus,Parser* parsers,Result* results,
                              const unsigned* masks,const Worker* jobs,const FunctionRanges* split,
-                             const TemplateBatch* batch,Parser* prepared,unsigned preparedCount,bool msvcFreeFunctions) {
+                             const TemplateBatch* batch,Parser* prepared,unsigned preparedCount,
+                             unsigned jobCount,bool msvcFreeFunctions) {
+    // Pack 4 independent warp-level workers per block (128 threads/block) so SM warp
+    // slots are saturated without intra-warp divergence or block-per-SM bottlenecks.
+    if (blockDim.x>=32 && (threadIdx.x&31)) return;
+    unsigned wid = blockDim.x>=32 ? (blockIdx.x*(blockDim.x/32)+(threadIdx.x/32)) : blockIdx.x;
+    if (wid>=jobCount) return;
     if (!jobs) {
         // Each specialization gets an independent warp. Reject dependencies
         // before parsing so a worker cannot resolve a call against a partial TU.
-        unsigned slot=blockIdx.x;
+        unsigned slot=wid;
         TemplateRow row=batch->rows[slot/ScalarTypes];
         unsigned start=row.token, signature=start+(row.second?8:5);
         Parser& p=prepared[slot];
@@ -2175,7 +2282,7 @@ static __global__ void lower(TokenStreamSoA ts,const TuDesc* tus,Parser* parsers
         if (p.pos!=end+1) p.bodyStart=0;
         return;
     }
-    const Worker job=jobs[blockIdx.x];
+    const Worker job=jobs[wid];
     const auto& tu=tus[job.tu];
     Range r{tu.tok_start,tu.tok_count};
     if (job.part!=Functions) r=split[job.tu].ranges[job.part];
@@ -2201,7 +2308,7 @@ static __global__ void validate_split(const Parser* parsers,const Worker* jobs,u
     if (job.part==Functions) return;
     const Parser& p=parsers[i];
     if (p.result.error[0] || p.nfunc!=1 || p.nrecord || p.nglobal || p.nconstant ||
-        p.nalias || p.ncb || p.scopeCount || p.funcs[0].ns || p.funcs[0].specialization ||
+        p.nalias || p.ncb || p.nlambda || p.scopeCount || p.funcs[0].ns || p.funcs[0].specialization ||
         p.result.size!=p.result.body || !p.result.size || p.pos!=p.ts.total_tokens) {
         if (!threadIdx.x) atomicExch(invalid+job.tu,1u);
         return;

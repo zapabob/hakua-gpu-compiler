@@ -184,6 +184,7 @@ static void print_usage(FILE* fp) {
         "  --next-unit            Separate CUDA inputs with different entry lists in one --outdir batch\n"
         "  --per-unit-math        Reset CUDA math options at each --next-unit (place before first separator)\n"
         "  --multi-gpu, --sli     Distribute multi-file / --next jobs across all compatible GPUs (heterogeneous SLI)\n"
+        "  --full-cores           Unlock full software CUDA warp/lane density (up to 32 lanes/warp, 2/3 VRAM pool)\n"
         "  --p2p-info             Print heterogeneous GPU SLI topology and CUDA P2P matrix\n"
         "  --p2p-test             Run live cross-GPU P2P / pinned-staged SLI transfer & kernel verification\n"
         "  -h, --help             Show this help message\n"
@@ -292,7 +293,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop" ||
-            a == "--multi-gpu" || a == "--sli") continue;
+            a == "--multi-gpu" || a == "--sli" || a == "--full-cores") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
         if (a == "-c") { opt.compile_only = true; }
         else if (a == "-nostdinc") { opt.nostdinc = true; }
@@ -1503,7 +1504,7 @@ static HANDLE connect_daemon_pipe(const std::string& pipe_name) {
 static const char* const WIN_DAEMON_ENV_KEYS[] = {
     "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
     "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS",
-    "GPUCC_PARSE_MAX_WORKERS", "GPUCC_PARSE_LPW", "GPUCC_INCLUDE_DIR"
+    "GPUCC_PARSE_MAX_WORKERS", "GPUCC_PARSE_LPW", "GPUCC_INCLUDE_DIR", "GPUCC_FULL_CORES"
 };
 
 static int run_daemon_client(int argc, char** argv, const std::string& raw_sock, bool stop_cmd) {
@@ -2133,7 +2134,7 @@ static std::string quote_win_arg(const std::string& s) {
     return out;
 }
 
-static int spawn_gpu_worker(const std::string& gpu_uuid, const std::vector<std::string>& args) {
+static int spawn_gpu_worker(const std::string& gpu_uuid, const std::vector<std::string>& args, bool detached = false) {
 #ifdef _WIN32
     char exe_path[4096];
     DWORD el = GetModuleFileNameA(nullptr, exe_path, (DWORD)sizeof(exe_path));
@@ -2173,10 +2174,16 @@ static int spawn_gpu_worker(const std::string& gpu_uuid, const std::vector<std::
     PROCESS_INFORMATION pi{};
     std::vector<char> mutable_cmd(cmdline.begin(), cmdline.end());
     mutable_cmd.push_back('\0');
-    if (!CreateProcessA(exe_path, mutable_cmd.data(), nullptr, nullptr, TRUE,
-                        0, env_block.data(), nullptr, &si, &pi)) {
+    DWORD flags = detached ? (DETACHED_PROCESS | CREATE_NO_WINDOW) : 0;
+    if (!CreateProcessA(exe_path, mutable_cmd.data(), nullptr, nullptr, detached ? FALSE : TRUE,
+                        flags, env_block.data(), nullptr, &si, &pi)) {
         fprintf(stderr, "gpucc --multi-gpu: CreateProcessA failed (err=%lu)\n", (unsigned long)GetLastError());
         return 1;
+    }
+    if (detached) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return 0;
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD exit_code = 1;
@@ -2191,6 +2198,11 @@ static int spawn_gpu_worker(const std::string& gpu_uuid, const std::vector<std::
     exe_path[el] = '\0';
     pid_t pid = ::fork();
     if (pid == 0) {
+        if (detached) {
+            ::setsid();
+            int dn = ::open("/dev/null", O_RDWR);
+            if (dn >= 0) { ::dup2(dn, 0); ::dup2(dn, 1); ::dup2(dn, 2); if (dn > 2) ::close(dn); }
+        }
         ::setenv("CUDA_VISIBLE_DEVICES", gpu_uuid.c_str(), 1);
         ::unsetenv("GPUCC_MULTI_GPU");
         ::unsetenv("GPUCC_DAEMON");
@@ -2202,10 +2214,89 @@ static int spawn_gpu_worker(const std::string& gpu_uuid, const std::vector<std::
         _exit(127);
     }
     if (pid < 0) return 1;
+    if (detached) return 0;
     int status = 0;
     ::waitpid(pid, &status, 0);
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 #endif
+}
+
+static int dispatch_gpu_daemon_worker(
+    const std::string& gpu_uuid,
+    const std::string& worker_sock,
+    const std::vector<std::string>& args,
+    bool stop_cmd)
+{
+#ifdef _WIN32
+    std::string pipe_name = normalize_win_pipe_name(worker_sock);
+    HANDLE h = connect_daemon_pipe(pipe_name);
+    if (h == INVALID_HANDLE_VALUE && !stop_cmd) {
+        std::vector<std::string> dargs = {args.empty() ? "gpucc" : args[0], "--daemon", "--daemon-sock", pipe_name};
+        if (spawn_gpu_worker(gpu_uuid, dargs, true) == 0) {
+            for (int tries = 0; tries < 1500; ++tries) {
+                Sleep(10);
+                h = connect_daemon_pipe(pipe_name);
+                if (h != INVALID_HANDLE_VALUE) break;
+            }
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        if (stop_cmd) return 0;
+        fprintf(stderr, "gpucc --multi-gpu --client: cannot connect to worker daemon %s\n", pipe_name.c_str());
+        return 1;
+    }
+
+    std::vector<uint8_t> req;
+    req.reserve(1024);
+    write_u32(req, DAEMON_MAGIC);
+    write_u32(req, stop_cmd ? DCMD_STOP : DCMD_COMPILE);
+    if (!stop_cmd) {
+        char cwdbuf[4096];
+        std::string cwd = _getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
+        write_str(req, cwd);
+        std::vector<std::pair<std::string, std::string>> envs;
+        for (const char* k : WIN_DAEMON_ENV_KEYS) {
+            if (const char* v = getenv(k)) envs.emplace_back(k, v);
+        }
+        write_u32(req, (uint32_t)envs.size());
+        for (const auto& kv : envs) { write_str(req, kv.first); write_str(req, kv.second); }
+        write_u32(req, (uint32_t)args.size());
+        for (const auto& a : args) write_str(req, a);
+    }
+    if (!write_all_handle(h, req.data(), req.size())) { CloseHandle(h); return 1; }
+    FlushFileBuffers(h);
+    uint32_t rc_u = 1;
+    std::string out_s, err_s;
+    if (!read_u32_handle(h, rc_u) || !read_str_handle(h, out_s) || !read_str_handle(h, err_s)) {
+        CloseHandle(h);
+        return 1;
+    }
+    CloseHandle(h);
+    static std::mutex io_mu;
+    if (!out_s.empty() || !err_s.empty()) {
+        std::lock_guard<std::mutex> lk(io_mu);
+        if (!out_s.empty()) fwrite(out_s.data(), 1, out_s.size(), stdout);
+        if (!err_s.empty()) fwrite(err_s.data(), 1, err_s.size(), stderr);
+        fflush(stdout); fflush(stderr);
+    }
+    return (int)(int32_t)rc_u;
+#else
+    (void)worker_sock;
+    if (stop_cmd) return 0;
+    return spawn_gpu_worker(gpu_uuid, args, false);
+#endif
+}
+
+static int stop_multi_gpu_daemons(const std::string& base_sock) {
+    gpucc::HeteroGpuCluster cluster;
+    if (!cluster.probe_fast()) return 0;
+    int rc = 0;
+    for (const auto& d : cluster.devices) {
+        std::string wsock = base_sock + "_gpu" + std::to_string(d.ordinal);
+        int r = dispatch_gpu_daemon_worker(d.uuid_str, wsock, {}, true);
+        if (r != 0) rc = r;
+    }
+    return rc;
 }
 
 static bool is_compilable_source_arg(const std::string& a) {
@@ -2216,10 +2307,14 @@ static bool is_compilable_source_arg(const std::string& a) {
            has_suffix(a, ".hip.h") || has_suffix(a, ".hip.cpp");
 }
 
-static int run_multi_gpu_sli(int argc, char** argv) {
+static int run_multi_gpu_sli(int argc, char** argv, bool use_daemon, const std::string& base_sock) {
     setenv("CUDA_MODULE_LOADING", "LAZY", 0);
     gpucc::HeteroGpuCluster cluster;
-    if (!cluster.probe((const void*)compiler_image_probe)) return -1;
+    if (use_daemon) {
+        if (!cluster.probe_fast()) return -1;
+    } else {
+        if (!cluster.probe((const void*)compiler_image_probe)) return -1;
+    }
     auto devs = cluster.compatible_devices();
     if (devs.size() < 2) return -1; // fallback to single-GPU path
 
@@ -2241,7 +2336,9 @@ static int run_multi_gpu_sli(int argc, char** argv) {
         std::vector<std::vector<std::string>> jobs;
         std::vector<std::string> cur;
         for (int i = 1; i < argc; ++i) {
-            if (!strcmp(argv[i], "--multi-gpu") || !strcmp(argv[i], "--sli")) continue;
+            if (!strcmp(argv[i], "--multi-gpu") || !strcmp(argv[i], "--sli") ||
+                !strcmp(argv[i], "--client")) continue;
+            if (!strcmp(argv[i], "--daemon-sock") && i + 1 < argc) { ++i; continue; }
             if (!strcmp(argv[i], "--next")) {
                 if (!cur.empty()) { jobs.push_back(std::move(cur)); cur.clear(); }
                 continue;
@@ -2269,9 +2366,10 @@ static int run_multi_gpu_sli(int argc, char** argv) {
         common_flags.push_back(argv[0]);
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
-            if (a == "--multi-gpu" || a == "--sli") continue;
+            if (a == "--multi-gpu" || a == "--sli" || a == "--client") continue;
+            if (a == "--daemon-sock" && i + 1 < argc) { ++i; continue; }
             if (a == "-o" || a == "--outdir" || a == "-I" || a == "-isystem" ||
-                a == "-D" || a == "-include" || a == "--batch-size" || a == "--daemon-sock") {
+                a == "-D" || a == "-include" || a == "--batch-size") {
                 common_flags.push_back(a);
                 if (i + 1 < argc) common_flags.push_back(argv[++i]);
                 continue;
@@ -2308,7 +2406,8 @@ static int run_multi_gpu_sli(int argc, char** argv) {
     if (active < 2) return -1;
 
     if (trace || profile) {
-        fprintf(stderr, "[MULTI-GPU-SLI] Dispatching across %d %s GPUs:\n",
+        fprintf(stderr, "[MULTI-GPU-SLI%s] Dispatching across %d %s GPUs:\n",
+                use_daemon ? "-DAEMON" : "",
                 active, cluster.is_heterogeneous ? "heterogeneous" : "homogeneous");
         for (size_t g = 0; g < devs.size(); ++g) {
             if (!gpu_cmds[g].empty()) {
@@ -2326,7 +2425,12 @@ static int run_multi_gpu_sli(int argc, char** argv) {
         if (gpu_cmds[g].empty()) continue;
         workers.emplace_back([&, g]() {
             auto wt0 = std::chrono::high_resolution_clock::now();
-            rcs[g] = spawn_gpu_worker(devs[g]->uuid_str, gpu_cmds[g]);
+            if (use_daemon) {
+                std::string wsock = base_sock + "_gpu" + std::to_string(devs[g]->ordinal);
+                rcs[g] = dispatch_gpu_daemon_worker(devs[g]->uuid_str, wsock, gpu_cmds[g], false);
+            } else {
+                rcs[g] = spawn_gpu_worker(devs[g]->uuid_str, gpu_cmds[g], false);
+            }
             auto wt1 = std::chrono::high_resolution_clock::now();
             ms[g] = std::chrono::duration<double, std::milli>(wt1 - wt0).count();
         });
@@ -2407,6 +2511,7 @@ int main(int argc, char** argv) {
         else if (a == "--p2p-info") p2p_info = true;
         else if (a == "--p2p-test") p2p_test = true;
         else if (a == "--multi-gpu" || a == "--sli") multi_gpu = true;
+        else if (a == "--full-cores") setenv("GPUCC_FULL_CORES", "1", 1);
         else if (a == "--daemon-sock" && i + 1 < argc) sock_path = argv[++i];
     }
     if (!multi_gpu) {
@@ -2427,18 +2532,21 @@ int main(int argc, char** argv) {
         setenv("CUDA_MODULE_LOADING", "LAZY", 0);
         return gpucc::run_p2p_self_test((const void*)compiler_image_probe);
     }
-    if (multi_gpu && !is_daemon && !is_stop) {
-        int mrc = run_multi_gpu_sli(argc, argv);
-        if (mrc >= 0) {
-            fflush(nullptr);
-            _exit(mrc);
-        }
-    }
     if (!no_daemon && !is_daemon && !is_stop && !is_client) {
         const char* env_d = getenv("GPUCC_DAEMON");
         if (env_d && env_d[0] && env_d[0] != '0') is_client = true;
     }
     if (no_daemon) is_client = false;
+    if (multi_gpu && is_stop) {
+        return stop_multi_gpu_daemons(sock_path);
+    }
+    if (multi_gpu && !is_daemon && !is_stop) {
+        int mrc = run_multi_gpu_sli(argc, argv, is_client, sock_path);
+        if (mrc >= 0) {
+            fflush(nullptr);
+            _exit(mrc);
+        }
+    }
 
     if (is_stop)   return run_daemon_client(argc, argv, sock_path, true);
     for (int i=1;i<argc;++i) if (!strcmp(argv[i],"--cxx-backend=host")) is_client=false;

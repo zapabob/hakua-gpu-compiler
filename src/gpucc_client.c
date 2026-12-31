@@ -25,6 +25,7 @@ static const char *const ENV_KEYS[] = {
     "GPUCC_INCLUDE_DIR",
     "GPUCC_MULTI_GPU",
     "GPUCC_P2P",
+    "GPUCC_FULL_CORES",
 };
 
 typedef struct {

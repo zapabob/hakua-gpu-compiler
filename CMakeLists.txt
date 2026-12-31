@@ -126,6 +126,8 @@ if(BUILD_TESTING)
     set_tests_properties(cpp_enum PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/enum-oracle")
     add_test(NAME cpp_int64_enum COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
              -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_int64_enum.cmake")
+    add_test(NAME cpp_lambda COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
+             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_lambda.cmake")
     add_test(NAME cpp_vendor COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
              -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_vendor.cmake")
     add_test(NAME win64_abi COMMAND "${CMAKE_COMMAND}"
@@ -151,5 +153,15 @@ if(BUILD_TESTING)
       "-Dcuda_inc=${CUDAToolkit_INCLUDE_DIRS}"
       "-Dcuda_lib=${CUDA_cuda_driver_LIBRARY}"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/unified_c_cpp_cuda.cmake")
+    add_test(NAME sli_daemon_cluster COMMAND "${CMAKE_COMMAND}"
+      "-Dcompiler=$<TARGET_FILE:gpucc>"
+      "-Dsrc=${CMAKE_CURRENT_SOURCE_DIR}/tests"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/sli_daemon_cluster.cmake")
+    add_test(NAME ptx_vec2_math_mma COMMAND "${CMAKE_COMMAND}"
+      "-Dcompiler=$<TARGET_FILE:gpucc>"
+      "-Dptxas=${CUDAToolkit_BIN_DIR}/ptxas${CMAKE_EXECUTABLE_SUFFIX}"
+      "-Dcuda_inc=${CUDAToolkit_INCLUDE_DIRS}"
+      "-Dcuda_lib=${CUDA_cuda_driver_LIBRARY}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/ptx_vec2_math_mma.cmake")
   endif()
 endif()

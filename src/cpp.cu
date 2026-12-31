@@ -25,10 +25,12 @@ bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfil
     std::vector<unsigned> pieces(count+1),first(count);
     CUDA_CHECK(cudaMemcpy(pieces.data(),flags,sizeof(unsigned)*(count+1),cudaMemcpyDeviceToHost));
 
-    // Reserve one slot per TU first. Keep the same peak parser budget as
-    // a single maximally split file, even for 96 large inputs.
+    // Reserve one slot per TU first. Scale total parser budget with SM count
+    // so all active SMs can stay saturated across multi-file waves.
+    unsigned sms=unsigned(gpu_dev_info().sm_count);
+    unsigned workerBudget=std::max(Functions, std::min(sms*8u, 1024u));
     std::vector<Worker> jobs;
-    unsigned remaining=Functions-count;
+    unsigned remaining=workerBudget>count ? workerBudget-count : 0u;
     for (unsigned u=0;u<count;++u) {
         if (pieces[u]-1>remaining) pieces[u]=1;
         remaining-=pieces[u]-1;
@@ -38,18 +40,22 @@ bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfil
     }
     unsigned workers=unsigned(jobs.size());
     unsigned rows=pieces[count];
-    unsigned extra=rows<=(Functions-workers)/ScalarTypes ? rows*ScalarTypes : 0;
+    unsigned extra=(workers<workerBudget && rows<=(workerBudget-workers)/ScalarTypes) ? rows*ScalarTypes : 0;
     CUDA_CHECK(cudaMalloc(&parser,sizeof(Parser)*(workers+extra)));
     CUDA_CHECK(cudaMalloc(&results,sizeof(Result)*workers));
     CUDA_CHECK(cudaMalloc(&deviceJobs,sizeof(Worker)*workers));
     CUDA_CHECK(cudaMemset(parser,0,sizeof(Parser)*(workers+extra)));
+    constexpr unsigned kWarpsPerBlock = 4;
     if (extra) {
-        lower<<<extra,1>>>(ts,tu,parser,results,masks,nullptr,split,batch,parser+workers,extra,msvcFreeFunctions);
+        unsigned grid=(extra+kWarpsPerBlock-1)/kWarpsPerBlock;
+        lower<<<grid,kWarpsPerBlock*32>>>(ts,tu,parser,results,masks,nullptr,split,batch,parser+workers,extra,extra,msvcFreeFunctions);
         CUDA_CHECK(cudaGetLastError());
     }
     auto launch=[&]() {
-        CUDA_CHECK(cudaMemcpy(deviceJobs,jobs.data(),sizeof(Worker)*jobs.size(),cudaMemcpyHostToDevice));
-        lower<<<unsigned(jobs.size()),1>>>(ts,tu,parser,results,masks,deviceJobs,split,batch,parser+workers,extra,msvcFreeFunctions);
+        unsigned njob=unsigned(jobs.size());
+        unsigned grid=(njob+kWarpsPerBlock-1)/kWarpsPerBlock;
+        CUDA_CHECK(cudaMemcpy(deviceJobs,jobs.data(),sizeof(Worker)*njob,cudaMemcpyHostToDevice));
+        lower<<<grid,kWarpsPerBlock*32>>>(ts,tu,parser,results,masks,deviceJobs,split,batch,parser+workers,extra,njob,msvcFreeFunctions);
         CUDA_CHECK(cudaGetLastError());
     };
     launch();

@@ -123,10 +123,12 @@ bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, i
     auto slices=reinterpret_cast<Slice*>(packed+capacity);
     auto cursor=reinterpret_cast<unsigned*>(slices+n);
     CUDA_CHECK(cudaMemset(slices,0,n*sizeof(Slice)+sizeof(unsigned)));
-    // Keep independent warps for sparse jobs. Dense batches have enough
-    // work to fill the SMs even when several definitions share a warp.
+    // Saturate active SMs across sparse and dense batches; --full-cores unlocks higher warp lane density.
     unsigned sms=unsigned(gpu_dev_info().sm_count);
-    unsigned lanes=n>=sms*32 ? 8 : 1;
+    bool fullCores = (getenv("GPUCC_FULL_CORES") != nullptr);
+    unsigned lanes = fullCores ? (n>=sms*4 ? 16u : n>=sms ? 8u : 4u)
+                               : (n>=sms*8 ? 8u : n>=sms*2 ? 4u : 1u);
+    if (lanes > n && n > 0) lanes = n;
     emit_functions<<<(n+lanes-1)/lanes,lanes>>>(ts,module,deviceJobs,slices,text,cursor,n,emitHost);
     CUDA_CHECK(cudaGetLastError());
     // Spread small batches across SMs without multiplying large grids.

@@ -301,6 +301,9 @@ test](../tests/cpp_ranges.cpp) and [callback example](../tests/cpp_library.cpp).
   Use `std::unique`, `remove` and `remove_if` with range erase to shrink
   a vector. Predicates for `all_of`, `any_of`, `none_of`, `find_if`,
   `count_if` and `remove_if` are non-throwing functions of type `bool(T)`.
+  Non-capturing lambdas (`[](params) { ... }` and `[](params) -> Ret { ... }`)
+  lower to static C functions and work with `auto`, function pointers,
+  immediate invocations (IIFE) and STL algorithm callbacks.
 
 #### Object lifetime and exceptions
 

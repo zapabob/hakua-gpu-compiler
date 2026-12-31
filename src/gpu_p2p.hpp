@@ -63,6 +63,51 @@ struct HeteroGpuCluster {
         return sm * arch_factor;
     }
 
+    // Lightweight topology probe using only cudaGetDeviceProperties (no CUDA context init).
+    bool probe_fast() {
+        devices.clear();
+        links.clear();
+        is_heterogeneous = false;
+
+        int count = 0;
+        cudaError_t err = cudaGetDeviceCount(&count);
+        if (err != cudaSuccess || count <= 0) {
+            cudaGetLastError();
+            return false;
+        }
+        for (int i = 0; i < count; ++i) {
+            cudaDeviceProp p{};
+            if (cudaGetDeviceProperties(&p, i) != cudaSuccess) {
+                cudaGetLastError();
+                continue;
+            }
+            GpuDeviceTopology d{};
+            d.ordinal = i;
+            snprintf(d.name, sizeof(d.name), "%s", p.name);
+            format_uuid(p.uuid, d.uuid_str);
+            d.major = p.major;
+            d.minor = p.minor;
+            d.sm_count = p.multiProcessorCount;
+            d.max_threads_per_sm = p.maxThreadsPerMultiProcessor;
+            d.total_vram = p.totalGlobalMem;
+            d.free_vram = p.totalGlobalMem;
+            d.sli_weight = compute_sli_weight(p);
+            d.compiler_compatible = (p.major >= 8);
+            devices.push_back(d);
+        }
+        if (devices.size() >= 2) {
+            for (size_t i = 1; i < devices.size(); ++i) {
+                if (devices[i].major != devices[0].major ||
+                    devices[i].minor != devices[0].minor ||
+                    strcmp(devices[i].name, devices[0].name) != 0) {
+                    is_heterogeneous = true;
+                    break;
+                }
+            }
+        }
+        return !devices.empty();
+    }
+
     bool probe(const void* compiler_probe_kernel) {
         devices.clear();
         links.clear();
@@ -168,19 +213,34 @@ struct HeteroGpuCluster {
         return nullptr;
     }
 
+    static int cuda_cores_per_sm(int major, int minor) {
+        if (major >= 12) return 128; // Blackwell (SM 120+)
+        if (major == 9) return 128;  // Hopper
+        if (major == 8 && minor >= 6) return 128; // Ampere GA102+ / Ada
+        if (major == 8) return 64;   // Ampere GA100
+        return 64;
+    }
+
     void print_topology(FILE* fp) const {
         double total_w = 0.0;
-        for (const auto& d : devices) if (d.compiler_compatible) total_w += d.sli_weight;
+        int total_sms = 0, total_cores = 0;
+        for (const auto& d : devices) {
+            if (d.compiler_compatible) total_w += d.sli_weight;
+            total_sms += d.sm_count;
+            total_cores += d.sm_count * cuda_cores_per_sm(d.major, d.minor);
+        }
         if (total_w <= 0.0) total_w = 1.0;
 
         fprintf(fp, "gpucc Heterogeneous Multi-GPU SLI & P2P Topology\n");
-        fprintf(fp, "  Devices: %zu (%s)\n", devices.size(),
+        fprintf(fp, "  Devices: %zu (%s) | Total Active: %d SMs / %d CUDA cores\n", devices.size(),
                 devices.size() < 2 ? "single-GPU" :
-                is_heterogeneous ? "heterogeneous multi-GPU SLI" : "homogeneous multi-GPU SLI");
+                is_heterogeneous ? "heterogeneous multi-GPU SLI" : "homogeneous multi-GPU SLI",
+                total_sms, total_cores);
         for (const auto& d : devices) {
             double share = d.compiler_compatible ? (100.0 * d.sli_weight / total_w) : 0.0;
-            fprintf(fp, "  [GPU %d] %s | sm_%d%d | SMs=%d | VRAM=%.1f/%.1f GiB | PCI=%s | compat=%s | SLI=%.1f%% | %s\n",
-                    d.ordinal, d.name, d.major, d.minor, d.sm_count,
+            int cores = d.sm_count * cuda_cores_per_sm(d.major, d.minor);
+            fprintf(fp, "  [GPU %d] %s | sm_%d%d | SMs=%d (%d cores) | VRAM=%.1f/%.1f GiB | PCI=%s | compat=%s | SLI=%.1f%% | %s\n",
+                    d.ordinal, d.name, d.major, d.minor, d.sm_count, cores,
                     (double)d.free_vram / (1024.0 * 1024.0 * 1024.0),
                     (double)d.total_vram / (1024.0 * 1024.0 * 1024.0),
                     d.pci_bus_id,

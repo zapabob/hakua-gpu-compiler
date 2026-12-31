@@ -23,6 +23,13 @@
             for (unsigned j=0;j<s.count;++j) { if (j) ch(','); typeText(s.args[j]); }
             text(");\n");
         }
+        for (unsigned i=0;i<nlambda;++i) {
+            const LambdaDef& L=lambdas[i];
+            text("static "); typeText(L.retType); text("gcpp_L"); num(i); ch('(');
+            if (!L.count) text("void");
+            for (unsigned j=0;j<L.count;++j) { if (j) ch(','); typeText(L.params[j].type); }
+            text(");\n");
+        }
         if (heap) text(R"c(
 void* malloc(unsigned long long);
 void* memset(void*,int,unsigned long long);
