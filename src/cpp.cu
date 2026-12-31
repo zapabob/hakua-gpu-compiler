@@ -2,7 +2,7 @@
 #include "gpu_cpp_lower.cuh"
 #include <chrono>
 
-bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfile& profile) {
+bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfile& profile, bool msvcFreeFunctions) {
     using namespace gpucc_cpp;
     auto start=std::chrono::steady_clock::now();
     Parser* parser=nullptr;
@@ -44,12 +44,12 @@ bool gpu_lower_cpp(TokenStreamSoA& ts, TuDesc* tu, unsigned count, CompileProfil
     CUDA_CHECK(cudaMalloc(&deviceJobs,sizeof(Worker)*workers));
     CUDA_CHECK(cudaMemset(parser,0,sizeof(Parser)*(workers+extra)));
     if (extra) {
-        lower<<<extra,1>>>(ts,tu,parser,results,masks,nullptr,split,batch,parser+workers,extra);
+        lower<<<extra,1>>>(ts,tu,parser,results,masks,nullptr,split,batch,parser+workers,extra,msvcFreeFunctions);
         CUDA_CHECK(cudaGetLastError());
     }
     auto launch=[&]() {
         CUDA_CHECK(cudaMemcpy(deviceJobs,jobs.data(),sizeof(Worker)*jobs.size(),cudaMemcpyHostToDevice));
-        lower<<<unsigned(jobs.size()),1>>>(ts,tu,parser,results,masks,deviceJobs,split,batch,parser+workers,extra);
+        lower<<<unsigned(jobs.size()),1>>>(ts,tu,parser,results,masks,deviceJobs,split,batch,parser+workers,extra,msvcFreeFunctions);
         CUDA_CHECK(cudaGetLastError());
     };
     launch();

@@ -1,0 +1,122 @@
+{
+  "utc": "2026-12-31T17:58:44.065148+00:00",
+  "gpucc": "9c7ddf8f6901174fbc1570c96f17be07e4b594715521c7dba4582b7ff07850f1",
+  "inputs": {
+    "fp_host.cmake": "286df4a437389db0bcf0fc30c6eef182168f172e6d2287844ef462dd1f158c56",
+    "fp_host_driver.cpp": "d690291861383d9ec1a586c224fe73c8d11d096da52eee3ff0d0eaa09eb69722",
+    "cpp_test_common.cmake": "8ac5f7252e7eb606e555380ea8d0d87dacefd1638044bb1b0e2a1760ac530306",
+    "ieee754.cu": "e2d5ab22e512b1b619184e4784f70f54352b46f03ff3b443cbc2578f3c7b78a1",
+    "fp_ops.cu": "6f12bcf12828263ff466bb1f6a145c6b8860f575897dbf144b95c1678c1be713"
+  },
+  "cases": {
+    "msvc-strict": {
+      "exit": 0,
+      "ok": true,
+      "references": [
+        "cl-2ee19060d840",
+        "fp-f6898e85587a"
+      ],
+      "comparisons": [
+        {
+          "label": "binary32 C/C++ vs MSVC",
+          "mismatch": 0,
+          "total": 327680
+        },
+        {
+          "label": "binary64 C/C++ vs MSVC",
+          "mismatch": 0,
+          "total": 327680
+        },
+        {
+          "label": "C literal",
+          "mismatch": 0,
+          "total": 19
+        },
+        {
+          "label": "C++ literal",
+          "mismatch": 0,
+          "total": 19
+        }
+      ]
+    },
+    "nvcc-reference": {
+      "exit": 0,
+      "ok": true,
+      "references": [],
+      "comparisons": []
+    },
+    "emit-86": {
+      "exit": 0,
+      "ok": true,
+      "references": [],
+      "comparisons": []
+    },
+    "nvcc-sm86": {
+      "exit": 0,
+      "ok": true,
+      "references": [
+        "nvcc-e52b5cefde1a",
+        "nvcc-d45fc4c0cee2",
+        "nvcc-1855d8344329",
+        "nvcc-c7f64d89fd6b"
+      ],
+      "comparisons": [
+        {
+          "label": "SM86 fp_ops",
+          "mismatch": 0,
+          "total": 458752
+        },
+        {
+          "label": "SM86 fp_ops64",
+          "mismatch": 0,
+          "total": 589824
+        },
+        {
+          "label": "literal",
+          "mismatch": 0,
+          "total": 10
+        }
+      ]
+    },
+    "emit-120": {
+      "exit": 0,
+      "ok": true,
+      "references": [],
+      "comparisons": []
+    },
+    "nvcc-sm120": {
+      "exit": 0,
+      "ok": true,
+      "references": [
+        "nvcc-e52b5cefde1a",
+        "nvcc-d45fc4c0cee2",
+        "nvcc-1855d8344329",
+        "nvcc-c7f64d89fd6b"
+      ],
+      "comparisons": [
+        {
+          "label": "SM120 fp_ops",
+          "mismatch": 0,
+          "total": 458752
+        },
+        {
+          "label": "SM120 fp_ops64",
+          "mismatch": 0,
+          "total": 589824
+        },
+        {
+          "label": "literal",
+          "mismatch": 0,
+          "total": 10
+        }
+      ]
+    }
+  },
+  "inventory": "e8bfb41f59f961085ae6a766f8824903610403072e5e2e8e2aef2cdaac7b51fa",
+  "runner": "4a1fe9d39eabaf4707c5351313e2e7d318b66b15b1e93341340b447f688b78ad",
+  "versions": {
+    "cl": "19.44.35230",
+    "nvcc": "13.5.79"
+  },
+  "passed": true
+}

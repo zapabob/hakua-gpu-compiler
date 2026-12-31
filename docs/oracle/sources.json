@@ -1,0 +1,77 @@
+{
+  "cl": {
+    "url": "https://learn.microsoft.com/en-us/cpp/build/reference/compiler-options-listed-alphabetically?view=msvc-170",
+    "sha256": "9aa37823523bd2576ba51a1740ece85a378c15a6ecb04d8b3a858f7daed59852",
+    "count": 249
+  },
+  "cpp": {
+    "url": "https://learn.microsoft.com/en-us/cpp/overview/visual-cpp-language-conformance?view=msvc-170",
+    "sha256": "e76475a7efeaec98e100ae30f83e3a008791076f4af7bc36e7f5006448043eb0",
+    "count": 576
+  },
+  "std": {
+    "url": "https://learn.microsoft.com/en-us/cpp/standard-library/cpp-standard-library-header-files?view=msvc-170",
+    "sha256": "6bda4733652a48d58b9203fd0a2221e36d26c2f289fbbe03b23cad4b5cf22c48",
+    "count": 111
+  },
+  "abi": {
+    "url": "https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention?view=msvc-170",
+    "sha256": "56b765fe6d5baa5a98aeef9599e5b53af6d05df6fbeaf733d96c56c95e73db7c",
+    "count": 5
+  },
+  "c": {
+    "url": "https://learn.microsoft.com/en-us/cpp/c-language/c-keywords?view=msvc-170",
+    "sha256": "7ae955ebbe2f6aaa6b31a87691c723270fe0a5dde554b0403798091b2a68ded4",
+    "count": 70
+  },
+  "kw": {
+    "url": "https://learn.microsoft.com/en-us/cpp/cpp/keywords-cpp?view=msvc-170",
+    "sha256": "620816e0e5a69070ddd778c27cf95d43dce837fb4d8763db5f5522bfa7e726d2",
+    "count": 199
+  },
+  "nvcc": {
+    "url": "https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/",
+    "sha256": "f5792e9f62ccf878359a99b275009d549ae7ab389ff10b4e95dbea2bf97c109e",
+    "count": 230
+  },
+  "ptx": {
+    "url": "https://docs.nvidia.com/cuda/parallel-thread-execution/",
+    "sha256": "02c041303e0cf1b458672f5f85a4b0b3b126f1ac4833d18d32d1dbe5eff53844",
+    "count": 212
+  },
+  "cuda": {
+    "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-support.html",
+    "sha256": "624f44bbb0cc3ae608ed49b0ef75ee79b6027b23a12330007e1156b3679f98f5",
+    "count": 216
+  },
+  "math": {
+    "url": "https://docs.nvidia.com/cuda/cuda-math-api/",
+    "sha256": "7ef917e3cb792eb3ddffcbf1977c85229942657c8dd402096f25e35d78150d81",
+    "count": 15
+  },
+  "ext": {
+    "url": "https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/cpp-language-extensions.html",
+    "sha256": "5f80ae05f38324204ecc038332a56d098b06698c381098e2fa1eb19b8eeaf5ef",
+    "count": 89
+  },
+  "macros": {
+    "url": "https://learn.microsoft.com/en-us/cpp/preprocessor/predefined-macros?view=msvc-170",
+    "sha256": "2faf3b15f29440a41ff8786742c8369dfc46340fd47d6797a4e24c9db9661068",
+    "count": 89
+  },
+  "intrin": {
+    "url": "https://learn.microsoft.com/en-us/cpp/intrinsics/x64-amd64-intrinsics-list?view=msvc-170",
+    "sha256": "c9ae3cf7e4be9a5518a060c38eddeacd5f9a5aa9b91210b833f9563d2286ba45",
+    "count": 1257
+  },
+  "fp": {
+    "url": "https://learn.microsoft.com/en-us/cpp/build/reference/fp-specify-floating-point-behavior?view=msvc-170",
+    "sha256": "56da39ae1b55e52a1792d17c79b3c89006d5e4a0026e45958351fe77ad7b896e",
+    "count": 3
+  },
+  "coff": {
+    "url": "https://learn.microsoft.com/en-us/windows/win32/debug/pe-format",
+    "sha256": "55d59dbf52cddbeefed3709e34dea9874d13b1454393a7e087a1ce2682d688ac",
+    "count": 116
+  }
+}

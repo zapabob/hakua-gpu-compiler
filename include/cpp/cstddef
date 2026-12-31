@@ -1,0 +1,9 @@
+#ifndef GPUCC_CPP_CSTDDEF
+#define GPUCC_CPP_CSTDDEF
+namespace std {
+using size_t = unsigned long long;
+using ptrdiff_t = long long;
+}
+using size_t = std::size_t;
+using ptrdiff_t = std::ptrdiff_t;
+#endif

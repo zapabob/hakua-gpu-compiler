@@ -396,11 +396,50 @@ With both packed S2 and QSA switches enabled the graph contains 107 C++
 and 106 CUDA compiler edges, down from 108 of each. These counts
 depend on the checkout and build options. They exclude unrelated test targets.
 
+## Check the Inkling2 launcher
+
+In a VS x64 developer shell, run the following from the GPUCC build
+directory with the absolute engine path in `$engine`.
+
+```powershell
+cmake "-Dcompiler=$PWD/gpucc.exe" "-Dengine=$engine" -P ../tests/strata_inkling_launcher.cmake
+```
+
+GPUCC compiles the original standalone Inkling2 main file with
+`--msvc-free-functions`. A small MSVC implementation of the declared
+`run` function checks argument forwarding, including spaces in a path,
+and returns 42. The test does not load the engine or a model.
+
+To check the Inkling2 row-pointer interface in the same shell, run
+`cmake "-Dcompiler=$PWD/gpucc.exe" "-Dengine=$engine" -P ../tests/strata_inkling_rows.cmake`.
+GPUCC reads the engine's original `ink_host_avx512.h` and calls an MSVC
+scalar implementation of its eight-argument `dot_sk_sub64` declaration.
+The test checks argument passing and row addressing without executing
+AVX-512 instructions.
+
+## Compare the C++ doorbell helper with MSVC
+
+Run this optional check from the GPUCC repository in an x64 developer
+shell. Set `$engine` to the absolute path of the Strata engine directory.
+The test compiles the original `strata/core/doorbell_res.hpp` twice and
+compares the returned addresses for 80 input combinations.
+
+```powershell
+$cc = (Resolve-Path build-win/gpucc.exe).Path
+Push-Location build-win
+try {
+  cmake "-Dcompiler=$cc" "-Dengine=$engine" -P ../tests/strata_doorbell.cmake
+  if ($LASTEXITCODE) { throw "Doorbell comparison failed" }
+} finally { Pop-Location }
+```
+
+This header check does not replace any production translation unit.
+
 ## BF16 GEMV and direct PTX launches
 
 In a unified Windows build already configured with the GPUCC hook, enable
-BF16 alongside S2. The direct PTX option applies only to enabled routing and
-nonfinite groups. Both switches default to off.
+BF16 alongside S2. The direct PTX option applies to enabled routing,
+nonfinite and Hy4 embedding groups. Both switches default to off.
 
 ```powershell
 cmake -S $engine -B $build -DGPUCC_STRATA_S2=ON -DGPUCC_STRATA_NORM=ON `
@@ -414,16 +453,22 @@ SM 86 and SM 120. The existing MSVC bridge compiles the extracted host code,
 including the choice of kernel and stream. The comparison target still
 builds the original kernels with NVCC as a reference.
 
-For routing and nonfinite detection, the CUDA driver loads GPUCC's standalone
+For routing, nonfinite detection and Hy4 embedding, the CUDA driver loads GPUCC's standalone
 SM 86 PTX and resolves the function in the current context. The driver may
-JIT on first use. Initialise the kernels before capturing a graph. The two
-generated inline PTX translation units drop out of the Strata build. NVCC
-still compiles the remaining code in the two mixed translation units.
+JIT on first use. Initialise the kernels before capturing a graph. With
+all three groups enabled, three generated inline PTX translation units
+drop out of the Strata build. NVCC still compiles the remaining mixed code.
 The hook rejects unexpected launch configurations and external PTX symbols.
 Disable the direct option to restore the inline PTX path.
 
+For Hy4, also enable `GPUCC_STRATA_ENTRIES` and `GPUCC_STRATA_HY4_EMBED`.
+The four embedding and conversion kernels use the original launch macro
+through a typed overload of `hy4::gpu_launch`. This preserves the stream
+and the `HY4_DRY_LAUNCH` switch. Leave that variable unset for comparisons.
+Run the `gpucc_entries_86_check` and `gpucc_entries_120_check` targets.
+
 On engine revision `ce989bd52`, enabling both switches on top of the
-213-invocation configuration above leaves 107 MSVC and 103 NVCC invocations
+213-invocation configuration above with Hy4 leaves 107 MSVC and 102 NVCC invocations
 in the dependency graph for `strata`. This is a build graph count. It does
 not establish whole-program equivalence or measure build time.
 

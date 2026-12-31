@@ -216,7 +216,7 @@ def main() -> None:
         modules = compile_entries(args.compiler, args.include, entries, Path(tmp), batch_units=args.batch_units)
         for entry, path in modules.items():
             products = render(entry, path.read_bytes().decode("utf8"))
-            if args.direct_ptx and entry.group in ("routing", "nonfinite"):
+            if args.direct_ptx and entry.group in ("routing", "nonfinite", "hy4_embed"):
                 direct_launches(entry, products)
             for target, text in products.items():
                 if target in outputs:
@@ -257,6 +257,11 @@ def direct_launches(entry: Entry, products: dict[Path, str]) -> None:
     source = products[output]
     ns = f"namespace gpucc_{entry.group} {{"
     bridge = Path(__file__).with_name("strata_direct.inl").read_text(encoding="utf8")
+    hy4 = entry.group == "hy4_embed"
+    if hy4:
+        # Hy4 passes a kernel to hipLaunchKernelGGL in other headers. A
+        # distinct argument type keeps ordinary CUDA launches unambiguous.
+        bridge += "\ntemplate<class F> struct DriverEntry { F invoke; };\n"
     text = text.replace(ns, '#include <cuda.h>\n#include <cstdio>\n#include <cstdlib>\n'
                         + ns + '\n' + bridge.replace("@MODULE@", module))
     for name in entry.kernels():
@@ -268,19 +273,37 @@ def direct_launches(entry: Entry, products: dict[Path, str]) -> None:
         if any(not n.isidentifier() for n in names):
             raise ValueError(f"unexpected parameter in {name}")
         addresses = ", ".join("&" + n for n in names)
-        wrapper = f"""inline void {name}(dim3 grid, dim3 block, unsigned shared_bytes,
+        function = f"invoke_{name}" if hy4 else name
+        wrapper = f"""inline void {function}(dim3 grid, dim3 block, unsigned shared_bytes,
     cudaStream_t stream, {params}) {{
     static const CUkernel kernel = resolve("{name}");
     void* arguments[] = {{{addresses}}};
     launch(kernel, grid, block, shared_bytes, stream, arguments);
 }}"""
+        if hy4:
+            wrapper += f"\nconstexpr DriverEntry<decltype(&{function})> {name}{{&{function}}};"
         text = text[:decl.start()] + wrapper + text[decl.end():]
+        if hy4:
+            continue
         # Only accept the original four-field configuration. dim3 may contain commas.
         call = unique(rf"\b{name}\s*<<<([^<>;]+)>>>\s*\(", source)
         if not re.fullmatch(r"(?:[^,()]|\([^()]*\)|dim3\((?:[^()]|\([^()]*\))*\))+,"
                             r"\s*\w+,\s*0,\s*(?:\(cudaStream_t\)\s*)?\w+", call[1]):
             raise ValueError(f"unsupported configuration for {name}")
         source = source[:call.start()] + f"{name}({call[1]}, " + source[call.end():]
+    if hy4:
+        text += """
+namespace hy4 {
+template<class F, class... Args>
+inline void gpu_launch(::gpucc_hy4_embed::DriverEntry<F> entry, dim3 grid,
+                       dim3 block, size_t shared, cudaStream_t stream, Args... args) {
+    static const bool dry = std::getenv("HY4_DRY_LAUNCH") != nullptr;
+    if (dry) return;
+    if (shared > 0xffffffffu) ::gpucc_hy4_embed::checked(CUDA_ERROR_INVALID_VALUE);
+    entry.invoke(grid, block, static_cast<unsigned>(shared), stream, args...);
+}
+}
+"""
     products[header] = text
     products[output] = source
 

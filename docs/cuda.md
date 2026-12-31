@@ -163,7 +163,8 @@ transfer. The host restores declaration order and writes one module per input. `
   common arithmetic type. Pointer and lvalue results are unsupported.
 - Explicit `__fadd_rn`, `__fsub_rn`, `__fmul_rn`, `__fdiv_rn` and
   `__fmaf_rn` map to round-to-nearest binary32 instructions.
-- Expressions support arithmetic and comparisons. Statements include initialized locals, assignment, `if/else`, return and integer `for` loops with `++` or `+=` updates. Built-ins expose all three axes of threadIdx, blockIdx, blockDim and gridDim.
+- Expressions support arithmetic, bitwise (`&`, `|`, `^`, `~`, `<<`, `>>`), logical (`!`, `&&`, `||`) and comparisons. Statements include initialized locals, compound assignments (`+=`, `-=`, `*=`, `/=`, `&=`, `|=`, `^=`, `<<=`, `>>=`), `if/else`, `switch` (with fallthrough and `default`), `for`, `while`, `do/while`, `break`, `continue` and early returns. Built-ins expose all three axes of threadIdx, blockIdx, blockDim and gridDim.
+- On SM 80+ (including SM 86 RTX 30 series and SM 120 Blackwell), warp-synchronous Tensor Core MMA intrinsics `__gpucc_mma_m16n8k16_f16` (`mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16`, unlocking full 2x FP16-accumulate Tensor Core rate on RTX 30 series vs 1/2-rate FP32-accumulate) and `__gpucc_mma_m16n8k16_f32` are supported.
 - Use `extern __shared__ int tile[];` for per-block dynamic storage. Unsized arrays share one base, aligned to eight bytes if any uses `double` and four otherwise. The caller must allocate enough bytes for **all** accessed indices.
 - A void host wrapper can contain a sequence of `kernel<<<grid, block[, bytes[, stream]]>>>(args);` calls to earlier definitions. Pass named arguments. Grid and block sizes accept scalars, `dim3(x[, y[, z]])` expressions, named `dim3` parameters and local constructor declarations. Missing axes default to one. Read `.x`, `.y` and `.z` in launch arithmetic. Use `sizeof(int)`, `sizeof(unsigned)`, `sizeof(float)` or `sizeof(double)` to calculate byte counts. Use `cudaStream_t` or `CUstream` parameters for streams, or zero for the default stream. Plain PTX retains launches as comments.
 - Limits per input are 64 definitions and 16 named parameters per definition. Each function has 64 live names, 512 virtual register indices and 64 KiB of generated text before embedding. Diagnostics refer to preprocessed token positions. CUDA runtime headers, general C++ and device-side launches are outside this subset.
@@ -368,8 +369,12 @@ addition separate. Use `fmaf` or `fma` to request one rounding. The optional
 `--fp-contract=fast` contracts a direct product in a compound addition and
 conflicts with strict mode. Approximate rsqrtf, expf, __expf, logf and tanhf
 are rejected in strict mode. The separate `--external-math` integration
-requires either `--device-only` or named device entries. It needs a CUDA
-device library and is incompatible with strict mode.
+requires either `--device-only` or named device entries and is incompatible
+with strict mode. Each PTX module declares only the maths functions it
+calls. Supply device implementations for those symbols when linking.
+For example, a kernel calling only `tanhf` needs just `gpucc_math_tanhf`.
+A neighbouring module in the same batch can use `--external-math` without
+requiring any maths library if its generated code has no such calls.
 For a double-precision `exp` call the consuming module must supply
 `gpucc_math_exp` with a 64-bit parameter and result. The Strata bridge
 generates this wrapper. Device code also accepts casts to `int64_t`,

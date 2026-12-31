@@ -2,123 +2,130 @@
 
 # Hakua GPU Compiler
 
-[**Download v0.2.5 · Windows x64**](https://github.com/zapabob/hakua-gpu-compiler/releases/download/v0.2.5/gpucc-v0.2.5-win64.zip) · [SHA-256](https://github.com/zapabob/hakua-gpu-compiler/releases/download/v0.2.5/gpucc-v0.2.5-win64.zip.sha256) · [English](#english) · [日本語](#日本語) · [Quick start](#quick-start) · [Strata](docs/strata.md)
+[**Download v0.3.0 · Windows x64**](https://github.com/zapabob/hakua-gpu-compiler/releases/download/v0.3.0/gpucc-v0.3.0-win64.zip) · [SHA-256](https://github.com/zapabob/hakua-gpu-compiler/releases/download/v0.3.0/gpucc-v0.3.0-win64.zip.sha256) · [English](#english) · [日本語](#日本語) · [Quick start](#quick-start) · [Strata](docs/strata.md)
 
 ## English
 
-**Hakua uses an NVIDIA GPU to compile programmes for both CPUs and GPUs.** Give `gpucc` a C or supported C++ source file to produce x86-64 code. Give it a CUDA kernel to produce PTX, optionally packaged with a C++ launch function.
+**Hakua uses NVIDIA GPUs to compile C, C++ and CUDA programmes in parallel for both CPUs and GPUs.** Give `gpucc` a C99 or supported C++ translation unit to emit native x86-64 objects (`COFF` on Windows, `ELF64` on Linux). Give it CUDA kernels to emit PTX 8.7 (SM 86 / SM 120) or a self-contained C++17 Driver API launch header.
 
-CUDA cores handle preprocessing, tokenisation, parsing and code generation. The host reads files, schedules the work and invokes the system linker. [Try the examples](#quick-start).
+CUDA cores run preprocessing, 9-state DFA monoid lexing, structural brace indexing, parsing, IR optimisation and code emission in parallel. On Windows, a resident Named Pipe CUDA daemon with a zero-CUDA thin client (`gpucc-client.exe`) eliminates cold driver initialisation overhead, and `--multi-gpu` / `--sli` fans out multi-file and `--next` builds concurrently across heterogeneous GPUs.
 
 | Input | Output | Target |
 | --- | --- | --- |
 | C99 with selected GNU extensions | COFF on Windows or ELF64 on Linux | x86-64 CPU |
-| [C++ subset](docs/cpp.md) | Native objects through the GPU C pipeline | x86-64 CPU |
-| [CUDA subset](docs/cuda.md) | PTX or a C++17 header with PTX and launch functions | SM 86 and SM 120 |
+| [C++ subset](docs/cpp.md) (64-bit ints, scoped/unscoped enums, templates, MSVC ABI) | Native objects through the GPU C pipeline | x86-64 CPU |
+| [CUDA subset](docs/cuda.md) (control flow, bit ops, SM 86/120 Tensor Core MMA) | PTX 8.7 or C++17 header with PTX and Driver API launchers | SM 86 & SM 120 |
 
-### What changed in v0.2.5
+### What changed in v0.3.0
 
-- **BF16 matrix–vector products.** GPUCC now recognises the bit copy used to unpack BF16 values and the shift loop used for block reductions. Strata can compile all four BF16 GEMV kernels with GPUCC.
-- **Direct PTX launches.** The optional [Strata integration](docs/strata.md#bf16-gemv-and-direct-ptx-launches) loads routing and non-finite detection kernels through the CUDA driver. This removes two NVCC compilation steps.
-- **C++ scalar algorithms.** The bundled `<algorithm>` now offers value-returning `std::min`, `std::max` and `std::clamp` for matching scalar types.
-- **CUDA transfers.** The device compiler handles selected vector copies, conditional row transfers and mapped-memory operations. See [CUDA support](docs/cuda.md) for restrictions.
+- **Windows resident CUDA daemon & thin client (`gpucc-client.exe`).** Named Pipe IPC (`--daemon`, `--client`, `--daemon-stop`, `--daemon-sock`) keeps the CUDA context and VRAM pools warm across compilations. Auto-spawns on first use; optional logon persistence via `scripts/Install-GpuccDaemonStartup.ps1` survives reboot/power-off in user space. Measured speedups on Windows: **69.1x** on C99 (`40.3 ms`), **16.1x** on C++ (`127.4 ms`), **32.8x** on CUDA PTX (`39.4 ms`).
+- **Heterogeneous Multi-GPU SLI & CUDA P2P (`--multi-gpu`, `--sli`, `--p2p-info`, `--p2p-test`).** Automatically probes all compatible GPUs, assigns architecture-weighted SLI shares (e.g., RTX 3080 SM 86 + RTX 5060 Ti SM 120), isolates each GPU worker by UUID and compiles C, C++ and CUDA jobs concurrently. Cross-GPU transfers use Direct P2P (`cudaMemcpyPeerAsync`) when supported and automatically fall back to a double-buffered pinned host SLI relay with bit-exact verification.
+- **RTX 30 series (SM 86) & SM 120 Tensor Core MMA intrinsics.** Added `__gpucc_mma_m16n8k16_f16` (`mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16`) and `__gpucc_mma_m16n8k16_f32`. On RTX 3080 (SM 86), FP16-accumulate MMA unlocks full Tensor Core throughput (**87.92 TFLOPS vs 49.45 TFLOPS** FP32-accumulate, **1.78x**). Topology output includes a non-intrusive 350W safe power guard check.
+- **GPU C++ 64-bit integers, enums & MSVC ABI.** Bundled `<cstdint>` and `<cstddef>` now provide `int64_t`, `uint64_t`, `intptr_t`, `uintptr_t`, `size_t` and `ptrdiff_t` with 64-bit literals, shifts, `constexpr` evaluation, scoped (`enum class`) and unscoped `enum` declarations, enclosing namespace lookup and Win64 MSVC `_J`/`_K` name decoration.
+- **CUDA PTX control flow & bit operations.** Added `do/while`, `break`, `continue`, `switch` (with fallthrough and `default`), bitwise `^`, `~`, logical `!` and compound `&=`, `^=`, `<<=`.
 
 ### Scope
 
-The native C++ path supports selected templates, containers, inheritance and virtual functions. Arbitrary STL headers, full RTTI and general C++ ABI compatibility remain incomplete. Use `--cxx-backend=host` to delegate a whole translation unit to the installed C++ compiler.
+The native GPU C++ path supports 8–64-bit integers, enums, selected templates, containers, inheritance, virtual dispatch and Win64 MSVC free-function interop. Arbitrary vendor STL headers, full RTTI and general C++ class ABI compatibility remain outside this subset; pass `--cxx-backend=host` to delegate a full translation unit to the installed C++ compiler.
 
-Windows uses LLP64 and the Microsoft x64 calling convention. Bundled C headers are partial. Windows SEH unwind metadata and daemon mode are unavailable. Strata still uses MSVC and NVCC. A complete engine build and model inference with this release remain unverified.
+Windows uses LLP64 and the Microsoft x64 calling convention. Windows SEH unwind metadata is unavailable. Hardware GPU power limits (e.g. 350W) are governed by the NVIDIA driver and are never modified by `gpucc`. Linux builds were not re-tested for this release.
+
+---
 
 ## 日本語
 
-**HakuaはNVIDIA GPU上で、CPU向けの機械語とGPU向けのPTXを生成するコンパイラです。** `gpucc` にCまたは対応範囲内のC++を渡すと、x86-64用のオブジェクトを生成します。CUDAカーネルからはPTXを生成し、必要に応じてC++の起動関数も出力できます。
+**Hakua は NVIDIA GPU 上で、C・C++・CUDA を並列高速コンパイルし、CPU 向け機械語と GPU 向け PTX を生成するコンパイラです。** `gpucc` に C99 または対応範囲の C++ を渡すとネイティブ x86-64 オブジェクト（Windows は COFF、Linux は ELF64）を生成し、CUDA カーネルからは PTX 8.7（SM 86 / SM 120）または C++17 Driver API 起動ヘッダーを出力します。
 
-前処理、字句解析、構文解析、コード生成はCUDAコアが担当します。ホスト側はファイルの読み込み、ジョブ管理、システムリンカーの呼び出しを行います。[実行例](#quick-start)から試せます。
+前処理、9 状態 DFA モノイド字句解析、括弧構造インデックス、構文解析、IR 最適化、コード生成を CUDA コアが並列実行します。Windows 版では Named Pipe 常駐 CUDA デーモンとゼロ CUDA 軽量クライアント（`gpucc-client.exe`）により起動オーバーヘッドを大幅に削減し、`--multi-gpu` / `--sli` で異種マルチ GPU による並列分散コンパイルを行えます。
 
 | 入力 | 出力 | 実行先 |
 | --- | --- | --- |
-| C99と一部のGNU拡張 | WindowsではCOFF、LinuxではELF64 | x86-64 CPU |
-| [C++の対応範囲](docs/cpp.md) | GPU上のCコンパイラを経由して生成したオブジェクト | x86-64 CPU |
-| [CUDAの対応範囲](docs/cuda.md) | PTX、またはPTXと起動関数を含むC++17ヘッダー | SM 86・SM 120 |
+| C99 と一部の GNU 拡張 | Windows は COFF、Linux は ELF64 | x86-64 CPU |
+| [C++ の対応範囲](docs/cpp.md)（64-bit 整数・enum・テンプレート・MSVC ABI） | GPU 上の C パイプライン経由で生成したオブジェクト | x86-64 CPU |
+| [CUDA の対応範囲](docs/cuda.md)（制御構文・ビット演算・SM 86/120 Tensor Core MMA） | PTX 8.7 または PTX と Driver API 起動関数を含む C++17 ヘッダー | SM 86・SM 120 |
 
-### v0.2.5の変更点
+### v0.3.0 の変更点
 
-- **BF16行列ベクトル積**。BF16のビット列を展開するコピーと、シフトで反復幅を半減するブロック内リダクションに対応しました。StrataのBF16 GEMV全4カーネルをGPUCCでコンパイルできます。
-- **PTXの直接起動**。[Strata連携](docs/strata.md#bf16-gemv-and-direct-ptx-launches)でルーティングと非有限値検出のPTXをCUDAドライバーから読み込み、NVCCのコンパイル工程を2件削減できます。
-- **C++のスカラー演算**。同じスカラー型の引数に対して、値を返す `std::min`、`std::max`、`std::clamp` を同梱の `<algorithm>` に追加しました。
-- **CUDAのデータ転送**。ベクトルコピー、条件付きの行転送、マップ済みメモリ操作の一部に対応しました。[CUDAの対応範囲](docs/cuda.md)に制約をまとめています。
+- **Windows 常駐 CUDA デーモン & 軽量クライアント（`gpucc-client.exe`）**。Named Pipe IPC（`--daemon` / `--client` / `--daemon-stop` / `--daemon-sock`）で CUDA コンテキストと VRAM プールを常駐化しました。初回呼び出し時に自動起動し、`scripts/Install-GpuccDaemonStartup.ps1` によりユーザー権限のみで Windows 再起動・電源オフ後の自動起動登録も行えます。Windows 実測で **C99 69.1 倍（40.3 ms）**、**C++ 16.1 倍（127.4 ms）**、**CUDA PTX 32.8 倍（39.4 ms）** の高速化を達成しました。
+- **異種マルチ GPU SLI 並列コンパイル & CUDA P2P（`--multi-gpu` / `--sli` / `--p2p-info` / `--p2p-test`）**。複数の互換 GPU（例: RTX 3080 SM 86 + RTX 5060 Ti SM 120）を自動検出し、世代・SM 数に応じた SLI 重み配分で C / C++ / CUDA のバッチや `--next` ジョブを UUID 隔離ワーカーへ並列分散します。GPU 間データ転送は Direct P2P（`cudaMemcpyPeerAsync`）に対応し、非対応構成ではダブルバッファのピン留めステージング SLI リレーへ自動フォールバックします。
+- **RTX 30 シリーズ（SM 86）& SM 120 Tensor Core MMA 命令**。`__gpucc_mma_m16n8k16_f16`（`mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16`）と `__gpucc_mma_m16n8k16_f32` を追加しました。RTX 3080（SM 86）で 1/2 レートとなる FP32 蓄積（49.45 TFLOPS）に対し、FP16 蓄積 MMA で **87.92 TFLOPS（1.78 倍）** のフル Tensor Core 帯域を引き出します。トポロジ表示には 350W 安全電力上限ガード確認を含みます。
+- **GPU C++ の 64-bit 整数・enum・MSVC ABI 拡張**。同梱の `<cstdint>` / `<cstddef>` に `int64_t` / `uint64_t` / `intptr_t` / `uintptr_t` / `size_t` / `ptrdiff_t` を追加し、64-bit リテラル・シフト・`constexpr`・`enum class` / 非スコープ `enum`・上位名前空間探索・Win64 MSVC `_J`/`_K` 名装飾に対応しました。
+- **CUDA PTX の制御構文・ビット演算拡張**。`do/while`、`break`、`continue`、`switch`（フォールスルー・`default`）、`^`、`~`、`!`、`&=`、`^=`、`<<=` に対応しました。
 
 ### 対応範囲と制約
 
-GPU版C++はテンプレート、コンテナー、継承、仮想関数の一部に対応しています。任意のSTLヘッダー、完全なRTTI、汎用C++ ABI互換は未完成です。`--cxx-backend=host` を指定すると、翻訳単位全体をインストール済みのC++コンパイラに渡します。
+GPU 版 C++ は 8〜64 ビット整数、列挙型、主要テンプレート・コンテナー、継承、仮想関数、Win64 MSVC 自由関数 ABI 相互運用に対応しています。任意のベンダー STL ヘッダー、完全な RTTI、汎用クラス ABI 互換は対象外です。`--cxx-backend=host` で翻訳単位全体をホスト C++ コンパイラへ委譲できます。
 
-Windows版はLLP64とMicrosoft x64呼び出し規約を使います。同梱Cヘッダーは一部に限られ、SEH巻き戻し情報の生成と常駐モードには未対応です。Strataには引き続きMSVCとNVCCが必要です。この版によるエンジン全体のビルドと実モデル推論は未検証です。
+Windows 版は LLP64 と Microsoft x64 呼び出し規約を使用し、SEH 巻き戻し情報は未対応です。物理 GPU の電力上限設定（350W 等）は NVIDIA ドライバーの管轄であり、`gpucc` はハードウェア設定を改変しません。Linux 版は本リリースでは実機再試験を行っていません。
+
+---
 
 ## Quick start
 
-Open Visual Studio 2022 x64 Developer PowerShell in the extracted ZIP. Keep `bin` and `include` together. Use an AVX2-capable CPU, a supported NVIDIA GPU with a compatible driver and the MSVC linker.
+Open Visual Studio 2022 x64 Developer PowerShell in the extracted ZIP. Keep `bin` and `include` together.
 
-ZIPを展開し、そのディレクトリでVisual Studio 2022のx64 Developer PowerShellを開きます。`bin` と `include` は同じ階層に置きます。AVX2対応CPU、対応するNVIDIA GPUとドライバー、MSVCリンカーが必要です。
+ZIP を展開し、Visual Studio 2022 の x64 Developer PowerShell で実行してください。`bin` と `include` は同じ階層に置きます。
 
 ```powershell
 $cc = ".\bin\gpucc.exe"
+$cl = ".\bin\gpucc-client.exe"
+
+# Direct C99 compile & run
 & $cc tests\win64_min.c -o answer.exe
 .\answer.exe
 $LASTEXITCODE  # 42
 
-& $cc --profile --cxx-backend=gpu -c tests\cpp_scalar_pairs.cpp -o pairs.obj
-& $cc --device-entry=reverse_blocks -arch=sm_120 tests\ptx_kernels.cu -o reverse.ptx
-& $cc --device-entry=reverse_blocks -arch=sm_86 --emit-host tests\ptx_kernels.cu -o reverse.launch.hpp
+# Ultra-fast resident CUDA daemon (auto-spawns on first call)
+& $cl -c tests\win64_min.c -o min.obj
+& $cl --cxx-backend=gpu -c tests\cpp_subset.cpp -o subset.obj
+& $cl --device-entry=reverse_blocks -arch=sm_120 tests\ptx_kernels.cu -o reverse.ptx
+& $cl --daemon-stop
+
+# Heterogeneous Multi-GPU SLI & CUDA P2P
+& $cc --p2p-info
+& $cc --p2p-test
+& $cc --multi-gpu --profile `
+  -c tests\win64_min.c -o a.obj `
+  --next --cxx-backend=gpu -c tests\cpp_subset.cpp -o b.obj `
+  --next --device-entry=reverse_blocks -arch=sm_86 tests\ptx_kernels.cu -o c.ptx
+
+# Optional: persist resident daemon across Windows reboot/power-off
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-GpuccDaemonStartup.ps1 -Install
 ```
 
-### Parallel CUDA example · CUDA並列コンパイル例
-
-```powershell
-& $cc --profile -arch=sm_86 --outdir out --per-unit-math `
-  --fp-strict --device-only tests\fp_ops.cu `
-  --next-unit --device-entry=reverse_blocks tests\ptx_kernels.cu
-```
-
-This writes `out/fp_ops.ptx` and `out/ptx_kernels.ptx`. With `--per-unit-math`, repeat `--fp-strict` in each unit requiring it. Use `--next` for different targets, definitions or include paths. These jobs run in order within one CUDA context.
-
-この例では2つのPTXを出力し、最初のファイルだけに厳密演算を適用します。`--per-unit-math` を使う場合は厳密演算が必要な入力ごとに `--fp-strict` を指定します。ターゲット、マクロ定義、インクルードパスが異なる場合は `--next` で区切ります。同じCUDAコンテキストで順番に実行します。
-
-[Kernel selection · 関数選択](docs/cuda.md#different-kernels-in-each-input) · [Launch functions · 起動例](docs/cuda.md#generated-driver-api-launches) · [GPU selection and profiling · GPU選択と計測](docs/benchmarks.md)
+[Daemon & Multi-GPU](docs/daemon.md) · [C++ support](docs/cpp.md) · [CUDA PTX & Tensor Core](docs/cuda.md) · [Benchmarks](docs/benchmarks.md) · [Strata](docs/strata.md)
 
 ## Verification · 検証
 
-The following checks ran on an RTX 3080 and an RTX 5060 Ti under Windows x64. Counts combine both cards. Float comparisons use the strict NVCC reference build.
-
-Windows x64でRTX 3080とRTX 5060 Tiを使い、次の結果を得ました。件数は2枚の合計です。浮動小数点の比較には厳密演算を指定したNVCC版を使いました。
+Verified on Windows x64 with **NVIDIA GeForce RTX 3080 (SM 86)** and **NVIDIA GeForce RTX 5060 Ti (SM 120)** under CUDA Toolkit 13.5 and MSVC 19.44.
 
 | Check · 試験 | Result · 結果 |
 | --- | --- |
-| BF16 GEMV | 2,696 outputs matched bit for bit · 2,696出力がビット一致 |
-| Expert routing · エキスパート振り分け | 20 cases passed · 20ケース合格 |
-| Non-finite logits · 非有限値検出 | 1,120 flags agreed with CPU and NVCC, including CUDA Graph replay · グラフ再実行を含む1,120件がCPU版・NVCC版と一致 |
-
-**Strata still requires MSVC and NVCC.** With the options in the [test record](_docs/2027-01-01_Strata_BF16_Direct_PTX_Codex.md), the build graph for `ce989bd52` went from 213 to 210 external compiler invocations (107 MSVC, 103 NVCC). This count measures dependencies. It gives no estimate of build time or general [IEEE 754 conformance](docs/cuda.md#floating-point-verification).
-
-**Strataのビルドには引き続きMSVCとNVCCが必要です。** [検証時の設定](_docs/2027-01-01_Strata_BF16_Direct_PTX_Codex.md)では、`ce989bd52` の外部コンパイラ呼び出しは213件から210件（MSVC 107件、NVCC 103件）に減りました。これはビルド依存関係の集計です。ビルド時間の短縮率やIEEE 754への完全準拠は未検証です。
+| CTest regression suite · CTest 全回帰試験 | **37 / 37 passed** (0 failed, including `win64_daemon`, `multi_gpu_p2p`, `cpp_int64_enum`, `ptx_control_tensorcore`, `unified_c_cpp_cuda`) |
+| Python test suite · Python 試験 | **26 passed**, 14 skipped, 7 subtests passed |
+| Windows Daemon speedup · 常駐デーモン高速化 | C99 **69.1x** (`40.3 ms`), C++ **16.1x** (`127.4 ms`), CUDA PTX **32.8x** (`39.4 ms`) |
+| Heterogeneous SLI & P2P · 異種マルチ GPU / P2P | RTX 3080 (59.5%) + RTX 5060 Ti (40.5%); 16 MiB bidirectional relay **1.62 / 1.66 GiB/s**, **BIT-EXACT PASS** |
+| Tensor Core MMA (SM 86 / SM 120) | RTX 3080: **87.92 vs 49.45 TFLOPS (1.78x)**; RTX 5060 Ti: **75.02 vs 41.76 TFLOPS (1.80x)** |
+| IEEE 754 strict parity · 厳密浮動小数点比較 | 0 mismatches vs MSVC `/fp:strict` (655,360 ops) and NVCC strict (2,097,152 ops, 58 literals) |
 
 ## Build from source · ソースからビルド
 
-Windows · CUDA Toolkit 13.5, CMake 3.31, Ninja, Visual Studio 2022. Run from the source repository. ソース一式のルートで実行してください。
+Windows · CUDA Toolkit 13.5, CMake 3.31, Ninja, Visual Studio 2022.
 
 ```powershell
 cmake --preset win-cuda
-cmake --build build-win -j1
+cmake --build build-win -j1 --target gpucc gpucc-client
 ctest --test-dir build-win --output-on-failure
 ```
 
-Linux x86-64 · CUDA Toolkit, Make and a host C compiler. Linux was not tested for this release. 今回はLinux版の実機試験を行っていません。
+Linux x86-64 · CUDA Toolkit, Make and a host C compiler.
 
 ```sh
 make -j"$(nproc)"
 make test
 ```
 
-[Architecture · 設計](docs/architecture.md) · [Development · 開発手順](docs/development-ja.md) · [Linux kernel · カーネル](docs/linux-workflow.md) · [Boot · 起動](docs/linux-kernel.md) · [Daemon · 常駐モード](docs/daemon.md)
+[Architecture · 設計](docs/architecture.md) · [Development · 開発手順](docs/development-ja.md) · [Oracle · 互換基準](docs/oracle/README.md) · [Implementation log · 実装ログ](_docs/2027-01-01_CUDA_Parallel_C_CPP_CUDA_MultiGPU_Daemon_Antigravity.md)
 
 ## Licence · ライセンス
 

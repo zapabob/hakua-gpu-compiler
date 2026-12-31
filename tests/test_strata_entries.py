@@ -6,9 +6,10 @@ import sys
 from pathlib import Path
 
 import pytest
-from scripts.strata_entries import direct_launches
-
-from scripts.strata_entries import Entry, compile_entries, definition_params, inline, render, unique, update, validate_body
+from scripts.strata_entries import (
+    Entry, compile_entries, definition_params, direct_launches, inline, render,
+    unique, update, validate_body,
+)
 
 MODULE = """.visible .entry k(.param .u64 arg0, .param .b32 arg1)
 {
@@ -46,6 +47,26 @@ def test_registers_do_not_shadow_nvcc_inputs() -> None:
     assert "mov.b32 %%gpucc_r1, %1;" in body
     assert "mov.u32 %%gpucc_r2, %%tid.x;" in body
     assert '"l"(p), "r"(n)' in body
+
+
+def test_hy4_driver_entries_keep_header_aliases(tmp_path: Path) -> None:
+    entry = Entry("hy4_embed", tmp_path / "kernels.h", tmp_path / "hy4_embed.cu")
+    header = entry.output.with_suffix(".cuh")
+    aliases = "".join(f"using ::gpucc_hy4_embed::{name};\n" for name in entry.kernels())
+    declarations = "".join(
+        f"extern __global__ void {name}(const float* __restrict__ x, size_t n);\n"
+        for name in entry.kernels()
+    )
+    products = {entry.output: aliases, entry.output.with_suffix(".ptx"): MODULE,
+                header: "namespace gpucc_hy4_embed {\n" + declarations + "}\n"}
+    direct_launches(entry, products)
+    assert products[entry.output] == aliases
+    assert "extern __global__" not in products[header]
+    assert products[header].count("inline void gpu_launch(") == 1
+    assert "HY4_DRY_LAUNCH" in products[header]
+    for name in entry.kernels():
+        assert f"DriverEntry<decltype(&invoke_{name})> {name}" in products[header]
+        assert f'resolve("{name}")' in products[header]
 
 
 def test_hy4_header_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

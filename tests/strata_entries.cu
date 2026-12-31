@@ -10,7 +10,9 @@
 #include "hy4.cuh"
 using namespace gpucc_hy4;
 #ifdef TEST_HY4_EMBED
+#ifndef GPUCC_DIRECT_HY4
 #include "hy4_embed.cuh"
+#endif
 #endif
 #ifdef TEST_NCX
 #include "ncx.cuh"
@@ -31,6 +33,14 @@ __device__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;"
 #include "ncx.reference.cuh"
 #endif
 }
+
+#ifdef GPUCC_DIRECT_HY4
+#include "hy4_gpu.h"
+#include "hy4_embed.cuh"
+#define RUN_EMBED(kernel, grid, ...) hipLaunchKernelGGL(gpucc_hy4_embed::kernel, dim3(grid), dim3(256), 0, nullptr, __VA_ARGS__)
+#else
+#define RUN_EMBED(kernel, grid, ...) gpucc_hy4_embed::kernel<<<grid,256>>>(__VA_ARGS__)
+#endif
 
 static int mismatches;
 template<class T>
@@ -82,19 +92,19 @@ static int check_hy4_embed() {
         half[i]=ref_half[i]=__float2half(-111.0f);
     }
     for (int i=0;i<packed+guard;++i) words[i]=ref_words[i]=0xdeadbeefu;
-    gpucc_hy4_embed::k_embed_hc<<<tokens+1,256>>>(weights,ids,actual,tokens);
+    RUN_EMBED(k_embed_hc,tokens+1,weights,ids,actual,tokens);
     reference::k_embed_hc<<<tokens+1,256>>>(weights,ids,expected,tokens);
     SYNC();
     compare("hy4 embedding",actual,expected,size);
-    gpucc_hy4_embed::k_hyb_pack<<<(packed+255)/256,256>>>(actual,ids,input,words,tokens);
+    RUN_EMBED(k_hyb_pack,(packed+255)/256,actual,ids,input,words,tokens);
     reference::k_hyb_pack<<<(packed+255)/256,256>>>(expected,ids,input,ref_words,tokens);
     SYNC();
     compare("hy4 pack",words,ref_words,packed+guard);
-    gpucc_hy4_embed::k_f2h<<<n/256+1,256>>>(actual,half,n);
+    RUN_EMBED(k_f2h,n/256+1,actual,half,n);
     reference::k_f2h<<<n/256+1,256>>>(expected,ref_half,n);
     SYNC();
     compare("hy4 half",half,ref_half,size);
-    gpucc_hy4_embed::k_add_f2h<<<n/256+1,256>>>(actual,input,half,n);
+    RUN_EMBED(k_add_f2h,n/256+1,actual,input,half,n);
     reference::k_add_f2h<<<n/256+1,256>>>(expected,input,ref_half,n);
     SYNC();
     compare("hy4 sum",actual,expected,size);

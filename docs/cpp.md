@@ -138,9 +138,23 @@ int main() {
 
 ### Windows C++ linkage and RTTI
 
+Declare a free function before calling it. Ordinary prototypes can precede
+the definition or refer to another GPUCC translation unit. Matching
+declarations share one overload slot. Parameter names are optional, and
+return types, linkage and `noexcept` must agree. Exceptions may not escape
+a function called through a forward declaration. Template and member
+functions still require definitions in place. The program entry point
+accepts `int main()` or `int main(int argc, char** argv)`.
+
+On Windows, use `--msvc-free-functions` with the GPU backend to apply MSVC
+decoration to ordinary external free functions in an unmodified source
+file. This leaves `main`, C linkage, static, inline, constexpr and template
+functions on their existing paths. The flag provides a limited interface
+for primitive signatures, not a general MSVC class ABI.
+
 The explicit `extern "C++"` spelling on Windows selects the MSVC x64
 symbol spelling for free functions with primitive return values and
-primitive, single-level pointer or lvalue reference parameters. This path
+primitive, pointer or scalar lvalue reference parameters. This path
 uses the existing Win64 calling convention and COFF emitter. Overloads,
 repeated pointer types and named nested namespaces are exercised by the
 [export test](../tests/cpp_msvc.cpp) and its [MSVC caller](../tests/cpp_msvc_host.cpp).
@@ -154,6 +168,32 @@ Compare `typeid(object)` with `typeid(Class)` or another object using `==`
 or `!=`. Use valid live objects. The underlying tags are private to one
 translation unit. Reference casts, `std::type_info` objects, `bad_typeid`
 and `bad_cast` are unsupported.
+
+### Type aliases and fixed-width integers
+
+The GPU backend accepts namespace-scope `using` and `typedef` for supported
+scalar types, pointers and function pointers. An alias shares the underlying
+type's overload identity and MSVC decoration. Unqualified lookup walks
+enclosing namespaces. Use fully named paths such as `strata::quant::Offset`
+to select a nested alias. Each translation unit has 32 alias slots.
+
+The bundled `<cstdint>` and `<cstddef>` supply signed and unsigned 8-, 16-,
+32- and 64-bit types (`int64_t`, `uint64_t`, `intptr_t`, `uintptr_t`, `size_t`,
+`ptrdiff_t`) in `std` and the global namespace. The 8- and 16-bit types promote
+to `int` in arithmetic; 64-bit integers (`long long`, `unsigned long long`)
+support 64-bit literals, `constexpr` evaluation, shifts up to 63 bits, and
+Win64 MSVC `_J`/`_K` name decoration. Both scoped (`enum class`/`enum struct`)
+and unscoped `enum` declarations are supported, including 64-bit underlying
+types. Plain `char` remains distinct from `signed char`. Top-level const
+aliases and alias templates are outside this subset. Each translation unit has
+64 alias slots. A pointer to const data is supported, for example
+`using Words = const std::uint32_t*;`.
+
+Function parameters can point to fixed-width rows of scalars, for
+example `const int8_t (*table)[5]`. The row width determines both the
+address stride and the decorated Win64 parameter type. This syntax is
+limited to parameters. Scalar template workers and numeric containers
+still use the original int, unsigned, float and double specialisations.
 
 ### Scalar range algorithms
 

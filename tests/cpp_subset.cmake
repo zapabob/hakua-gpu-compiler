@@ -128,6 +128,63 @@ run(0 ./mixed_split/parallel_sub.exe)
 reject("${simple} ${simple}" "duplicate overload")
 reject("${independent} extern \"C\" int fi0(int x){return x;}" "duplicate C linkage name")
 reject("int f(int x){return x;} int f(int y){return y;}" "duplicate overload")
+reject("int f(int); float f(int);" "conflicting function declaration")
+reject("int f(int) noexcept; int f(int x){return x;}" "conflicting function declaration")
+reject("int f(int); int f(int x){return x;} int f(int y){return y;}" "duplicate overload")
+reject("int f(int); int f(int x){throw x;}" "forward declaration cannot propagate")
+file(WRITE forward_api.hpp [=[
+#pragma once
+namespace dispatch::cpu {
+int pick(int, int) noexcept;
+int pick(int x, int y) noexcept;
+int pick(const int*, int);
+}
+]=])
+file(WRITE forward_impl.cpp [=[
+#include "forward_api.hpp"
+namespace dispatch::cpu {
+int pick(const int* p, int n) { return pick(*p,n); }
+int pick(int x,int y) noexcept { return x+y; }
+int pick(int,int) noexcept;
+}
+]=])
+file(WRITE forward_use.cpp [=[
+#include "forward_api.hpp"
+int odd(int);
+int even(int x) { if (x==0) return 1; return odd(x-1); }
+int odd(int x) { if (x==0) return 0; return even(x-1); }
+int main() {
+    int x=39;
+    return dispatch::cpu::pick(&x,3)==42 && even(6) && odd(5) ? 0 : 1;
+}
+]=])
+run(0 "${compiler}" --cxx-backend=gpu -c forward_impl.cpp forward_use.cpp --outdir forward_batch)
+run(0 link /nologo /out:forward_test.exe forward_batch/forward_impl.obj forward_batch/forward_use.obj
+    libcmt.lib libvcruntime.lib libucrt.lib kernel32.lib)
+run(0 ./forward_test.exe)
+reject("int main(int x){return x;}" "expected int main")
+reject("int main(int, const char**){return 1;}" "expected int main")
+file(WRITE argv_gpu.cpp [=[
+namespace app {
+int launch(int,char**);
+int adjust(int);
+int adjust(int n) { return n+1; }
+}
+int main(int argc,char* argv[]) { return app::launch(app::adjust(argc),argv); }
+]=])
+file(WRITE argv_host.cpp [=[
+#include <cstring>
+namespace app {
+int adjust(int);
+int launch(int n,char** argv) {
+    return n==4 && adjust(n)==5 && !std::strcmp(argv[1],"red") &&
+           !std::strcmp(argv[2],"green") && !argv[3] ? 0 : 1;
+}
+}
+]=])
+run(0 "${compiler}" --msvc-free-functions -c argv_gpu.cpp -o argv_gpu.obj)
+run(0 cl /nologo /std:c++17 /W4 /WX /O2 argv_host.cpp argv_gpu.obj)
+run(0 ./argv_host.exe red green)
 reject("int f(int& x){return x;} int main(){return f(2);}" "reference binding")
 reject("int f(const int& x){x=3;return x;}" "writable scalar")
 reject("int f(int x){constexpr int y=x;return y;}" "not a constant expression")
@@ -348,5 +405,11 @@ run(0 "${compiler}" --cxx-backend=gpu -c "${src}/cpp_msvc.cpp" -o msvc_exports.o
 run(0 cl /nologo /W4 /WX /std:c++20 /O2 "${src}/cpp_msvc_host.cpp" msvc_exports.obj)
 run(0 ./cpp_msvc_host.exe)
 message(STATUS "${log}")
+reject("namespace n { using Index=int; } namespace n { typedef unsigned Index; }" "conflicting type alias")
+reject("using T=const int;" "top-level const alias unsupported")
+reject("constexpr unsigned char x=256.0;" "constexpr conversion out of range")
+reject("constexpr short x=-32769.0;" "constexpr conversion out of range")
+reject("int bad(const signed char (*p)[0]);" "array bound out of range")
+reject("namespace n {using T=int;} using X=T;" "expected alias type")
 reject("struct X{int x;}; extern \"C++\" int f(X& x){return x.x;}" "primitive signature")
 reject("#include <memory>\nvoid f(){std::unique_ptr<int> a;std::unique_ptr<int> b=a;}" "no viable overload")

@@ -8,6 +8,8 @@
         }
     }
     __device__ void runtime() {
+        if (staticGuards)
+            text("void _Init_thread_header(int*);void _Init_thread_footer(int*);\n");
         if (pairs) for (unsigned i=0;i<nrecord;++i) if (!records[i].name) {
             typeText(Record+i); text("{ ");
             typeText(records[i].fields[0].type); text("f0; ");

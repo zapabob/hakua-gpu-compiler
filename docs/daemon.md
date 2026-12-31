@@ -54,3 +54,25 @@ The daemon maintains a sound `mtime` + `size` + `inode` + directory-validated sn
 | `GPUCC_NO_PCH=1` | Disable automatic Multi-PCH |
 | `GPUCC_MAX_PCHS=<N>` | Cap the number of Multi-PCH anchors (`0–32`) |
 | `GPUCC_NO_INPROC_ASM=1` | Force external GNU `as` instead of in-process Mini-GAS |
+| `GPUCC_MULTI_GPU=1` | Enable heterogeneous multi-GPU SLI fan-out (`--multi-gpu` / `--sli`) |
+
+---
+
+## Windows Resident Daemon & Heterogeneous Multi-GPU SLI / P2P
+
+Windows builds include both `gpucc.exe` (`--daemon`, `--client`, `--daemon-stop`, `--daemon-sock`) and the zero-CUDA thin client `gpucc-client.exe` communicating over Windows Named Pipes (`\\.\pipe\gpucc_daemon_<user>`).
+
+```powershell
+# Auto-spawns the background CUDA daemon on first call; subsequent calls reuse the hot CUDA context
+.\build-win\unit-wave\gpucc-client.exe -c tests\win64_min.c -o min.obj
+.\build-win\unit-wave\gpucc-client.exe --cxx-backend=gpu -c tests\cpp_subset.cpp -o subset.obj
+.\build-win\unit-wave\gpucc-client.exe --device-entry=reverse_blocks -arch=sm_86 tests\ptx_kernels.cu -o reverse.ptx
+
+# Optional: persist daemon startup across Windows reboot/power-off (current user only)
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\Install-GpuccDaemonStartup.ps1 -Install
+
+# Heterogeneous multi-GPU SLI fan-out (e.g., RTX 3080 SM 86 + RTX 5060 Ti SM 120) & P2P probe/test
+.\build-win\unit-wave\gpucc.exe --p2p-info
+.\build-win\unit-wave\gpucc.exe --p2p-test
+.\build-win\unit-wave\gpucc.exe --multi-gpu --profile -c tests\win64_min.c -o a.obj --next --cxx-backend=gpu -c tests\cpp_subset.cpp -o b.obj --next --device-entry=reverse_blocks -arch=sm_120 tests\ptx_kernels.cu -o c.ptx
+```

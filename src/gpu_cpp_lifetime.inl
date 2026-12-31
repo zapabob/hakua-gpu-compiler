@@ -33,8 +33,9 @@
         if (ok() && r.bases) startBases(calls,mask);
         activate();
         // C++ initializes members in declaration order.
-        for (unsigned i=0;i<r.count;++i) if (values[i]) {
-            text("self->f"); num(i); ch('='); emit(values[i]); text(";\n");
+        for (unsigned i=0;i<r.count;++i) {
+            unsigned x=values[i]?values[i]:r.defaults[i];
+            if (x) { text("self->f"); num(i); ch('='); emit(x); text(";\n"); }
         }
     }
     __device__ void construct(unsigned t) {

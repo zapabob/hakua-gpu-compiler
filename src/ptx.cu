@@ -152,13 +152,14 @@ bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, i
         const auto& host=modules[tu];
         std::string header=".version 8.7\n.target sm_"+std::to_string(sm)+"\n.address_size 64\n\n";
         std::string wrappers;
-        bool usesExp64=false;
-        for (unsigned i=0;i<host.count;++i) usesExp64 |= info[job+i].usesExp64;
-        if (usesExp64)
-            header+=".extern .func (.param .b64 result) gpucc_math_exp(.param .b64 arg);\n";
-        if ((selections?selections[tu]:entries).externalMath)
-            for (const char* name:{"tanhf","logf","log1pf","fast_expf","expf","rsqrtf"})
-                header+=std::string(".extern .func (.param .b32 result) gpucc_math_")+name+"(.param .b32 arg);\n";
+        unsigned imports=0;
+        for (unsigned i=0;i<host.count;++i) imports |= info[job+i].imports;
+        for (unsigned f=0;f<ImportCount;++f) {
+            if (!(imports & (1u<<f))) continue;
+            const char* width = f==Exp64 ? ".b64" : ".b32";
+            header+=std::string(".extern .func (.param ")+width+" result) gpucc_math_"+
+                    mathName(MathImport(f))+"(.param "+width+" arg);\n";
+        }
         if (host.dynamic) header+=".extern .shared .align "+std::to_string(host.dynamic)+" .b8 $gpucc_dynamic[];\n";
         for (unsigned i=0;i<host.count;++i) {
             const Slice& slice=info[job++];

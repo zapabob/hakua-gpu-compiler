@@ -1,8 +1,251 @@
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#include <stdint.h>
 #include <stdio.h>
-int main(void) {
-    fputs("gpucc-client: Windows requires direct compilation with gpucc.exe\n", stderr);
+#include <stdlib.h>
+#include <string.h>
+
+#define DAEMON_MAGIC 0x47505543u /* "GPUC" */
+#define DCMD_COMPILE 1u
+#define DCMD_STOP    2u
+
+static const char *const ENV_KEYS[] = {
+    "GPUCC_TRACE",
+    "GPUCC_NO_PCH",
+    "GPUCC_MAX_PCHS",
+    "GPUCC_NO_COMP_PCH",
+    "GPUCC_KEEP_ASM",
+    "GPUCC_NO_INPROC_ASM",
+    "GPUCC_NO_TAIL_SCHED",
+    "GPUCC_DISK_THREADS",
+    "GPUCC_PARSE_MAX_WORKERS",
+    "GPUCC_PARSE_LPW",
+    "GPUCC_INCLUDE_DIR",
+    "GPUCC_MULTI_GPU",
+    "GPUCC_P2P",
+};
+
+typedef struct {
+    uint8_t *data;
+    size_t   len;
+    size_t   cap;
+    int      heap;
+} Buf;
+
+static int buf_reserve(Buf *b, size_t extra) {
+    if (b->len + extra <= b->cap) return 1;
+    size_t ncap = b->cap ? b->cap * 2 : 4096;
+    while (ncap < b->len + extra) ncap *= 2;
+    uint8_t *p = b->heap ? (uint8_t *)realloc(b->data, ncap) : (uint8_t *)malloc(ncap);
+    if (!p) return 0;
+    if (!b->heap && b->len > 0) memcpy(p, b->data, b->len);
+    b->data = p;
+    b->cap = ncap;
+    b->heap = 1;
     return 1;
+}
+
+static int buf_u32(Buf *b, uint32_t v) {
+    if (!buf_reserve(b, 4)) return 0;
+    uint8_t *p = b->data + b->len;
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+    b->len += 4;
+    return 1;
+}
+
+static int buf_str(Buf *b, const char *s, size_t n) {
+    if (!buf_u32(b, (uint32_t)n)) return 0;
+    if (n > 0) {
+        if (!buf_reserve(b, n)) return 0;
+        memcpy(b->data + b->len, s, n);
+        b->len += n;
+    }
+    return 1;
+}
+
+static int write_all_handle(HANDLE h, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t done = 0;
+    while (done < n) {
+        DWORD chunk = (DWORD)((n - done) > (1u << 20) ? (1u << 20) : (n - done));
+        DWORD written = 0;
+        if (!WriteFile(h, p + done, chunk, &written, NULL) || written == 0) return 0;
+        done += written;
+    }
+    return 1;
+}
+
+static int read_all_handle(HANDLE h, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < n) {
+        DWORD chunk = (DWORD)((n - done) > (1u << 20) ? (1u << 20) : (n - done));
+        DWORD got = 0;
+        if (!ReadFile(h, p + done, chunk, &got, NULL) || got == 0) return 0;
+        done += got;
+    }
+    return 1;
+}
+
+static int read_u32_handle(HANDLE h, uint32_t *out) {
+    uint8_t t[4];
+    if (!read_all_handle(h, t, 4)) return 0;
+    *out = (uint32_t)t[0] | ((uint32_t)t[1] << 8) | ((uint32_t)t[2] << 16) | ((uint32_t)t[3] << 24);
+    return 1;
+}
+
+static void normalize_pipe_name(const char *raw, char *out, size_t cap) {
+    if (strncmp(raw, "\\\\.\\pipe\\", 9) == 0) {
+        snprintf(out, cap, "%s", raw);
+        return;
+    }
+    size_t pos = (size_t)snprintf(out, cap, "\\\\.\\pipe\\");
+    for (size_t i = 0; raw[i] && pos + 1 < cap; ++i) {
+        unsigned char c = (unsigned char)raw[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
+            out[pos++] = (char)c;
+        } else {
+            out[pos++] = '_';
+        }
+    }
+    out[pos] = '\0';
+}
+
+static HANDLE connect_pipe(const char *pipe_name) {
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        HANDLE h = CreateFileA(pipe_name, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+        if (h != INVALID_HANDLE_VALUE) return h;
+        if (GetLastError() == ERROR_PIPE_BUSY) {
+            if (!WaitNamedPipeA(pipe_name, 5000)) return INVALID_HANDLE_VALUE;
+            continue;
+        }
+        return INVALID_HANDLE_VALUE;
+    }
+    return INVALID_HANDLE_VALUE;
+}
+
+int main(int argc, char **argv) {
+    int stop_cmd = 0;
+    char pipe_name[512] = {0};
+    const char *env_sock = getenv("GPUCC_DAEMON_SOCK");
+    if (env_sock && env_sock[0]) {
+        normalize_pipe_name(env_sock, pipe_name, sizeof(pipe_name));
+    } else {
+        char user[256] = {0};
+        DWORD ulen = (DWORD)sizeof(user);
+        if (!GetUserNameA(user, &ulen) || !user[0]) snprintf(user, sizeof(user), "default");
+        char raw[300];
+        snprintf(raw, sizeof(raw), "gpucc_daemon_%s", user);
+        normalize_pipe_name(raw, pipe_name, sizeof(pipe_name));
+    }
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--daemon-stop") == 0) stop_cmd = 1;
+        else if (strcmp(argv[i], "--daemon-sock") == 0 && i + 1 < argc) {
+            normalize_pipe_name(argv[++i], pipe_name, sizeof(pipe_name));
+        }
+    }
+
+    HANDLE h = connect_pipe(pipe_name);
+    if (h == INVALID_HANDLE_VALUE && !stop_cmd) {
+        char exe_path[4096];
+        DWORD el = GetModuleFileNameA(NULL, exe_path, (DWORD)sizeof(exe_path));
+        if (el > 0 && el < sizeof(exe_path)) {
+            char *slash = strrchr(exe_path, '\\');
+            if (!slash) slash = strrchr(exe_path, '/');
+            char daemon_exe[4096];
+            if (slash) {
+                size_t dir_len = (size_t)(slash - exe_path + 1);
+                snprintf(daemon_exe, sizeof(daemon_exe), "%.*sgpucc.exe", (int)dir_len, exe_path);
+            } else {
+                snprintf(daemon_exe, sizeof(daemon_exe), "gpucc.exe");
+            }
+            char cmdline[4608];
+            snprintf(cmdline, sizeof(cmdline), "\"%s\" --daemon --daemon-sock \"%s\"", daemon_exe, pipe_name);
+            STARTUPINFOA si;
+            PROCESS_INFORMATION pi;
+            ZeroMemory(&si, sizeof(si));
+            ZeroMemory(&pi, sizeof(pi));
+            si.cb = sizeof(si);
+            if (CreateProcessA(daemon_exe, cmdline, NULL, NULL, FALSE,
+                               DETACHED_PROCESS | CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                for (int tries = 0; tries < 1500; ++tries) {
+                    Sleep(10);
+                    h = connect_pipe(pipe_name);
+                    if (h != INVALID_HANDLE_VALUE) break;
+                }
+            }
+        }
+    }
+    if (h == INVALID_HANDLE_VALUE) {
+        if (stop_cmd) return 0;
+        fprintf(stderr, "gpucc-client: cannot connect to daemon at %s\n", pipe_name);
+        return 1;
+    }
+
+    uint8_t stack_buf[8192];
+    Buf req = { stack_buf, 0, sizeof(stack_buf), 0 };
+    if (!buf_u32(&req, DAEMON_MAGIC) || !buf_u32(&req, stop_cmd ? DCMD_STOP : DCMD_COMPILE)) {
+        CloseHandle(h);
+        return 1;
+    }
+    if (!stop_cmd) {
+        char cwdbuf[4096];
+        const char *cwd = _getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
+        buf_str(&req, cwd, strlen(cwd));
+        uint32_t nenv = 0;
+        size_t nkeys = sizeof(ENV_KEYS) / sizeof(ENV_KEYS[0]);
+        for (size_t i = 0; i < nkeys; ++i) if (getenv(ENV_KEYS[i])) ++nenv;
+        buf_u32(&req, nenv);
+        for (size_t i = 0; i < nkeys; ++i) {
+            const char *v = getenv(ENV_KEYS[i]);
+            if (v) {
+                buf_str(&req, ENV_KEYS[i], strlen(ENV_KEYS[i]));
+                buf_str(&req, v, strlen(v));
+            }
+        }
+        buf_u32(&req, (uint32_t)argc);
+        for (int i = 0; i < argc; ++i) buf_str(&req, argv[i], strlen(argv[i]));
+    }
+
+    int ok = write_all_handle(h, req.data, req.len);
+    if (req.heap) free(req.data);
+    if (!ok) { CloseHandle(h); return 1; }
+    FlushFileBuffers(h);
+
+    uint32_t rc_u = 1, out_len = 0, err_len = 0;
+    if (!read_u32_handle(h, &rc_u) || !read_u32_handle(h, &out_len) || out_len > (64u << 20)) {
+        CloseHandle(h);
+        return 1;
+    }
+    if (out_len > 0) {
+        char *buf = (char *)malloc(out_len);
+        if (!buf || !read_all_handle(h, buf, out_len)) { free(buf); CloseHandle(h); return 1; }
+        fwrite(buf, 1, out_len, stdout);
+        free(buf);
+    }
+    if (!read_u32_handle(h, &err_len) || err_len > (64u << 20)) {
+        CloseHandle(h);
+        return 1;
+    }
+    if (err_len > 0) {
+        char *buf = (char *)malloc(err_len);
+        if (!buf || !read_all_handle(h, buf, err_len)) { free(buf); CloseHandle(h); return 1; }
+        fwrite(buf, 1, err_len, stderr);
+        free(buf);
+    }
+    CloseHandle(h);
+    fflush(stdout);
+    fflush(stderr);
+    return (int)(int32_t)rc_u;
 }
 #else
 #define _GNU_SOURCE

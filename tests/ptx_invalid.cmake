@@ -369,6 +369,37 @@ foreach(mode IN ITEMS strict contract)
   endforeach()
 endforeach()
 
+# Imports must be the union of all functions in one unit, even when
+# neighbouring units in the same wave also enable external maths.
+file(WRITE "imports_many.cu" [=[
+__global__ void first(float *a){a[0]=tanhf(a[0])+logf(a[1]);}
+__global__ void second(float *a){a[0]=tanhf(a[0])+__expf(a[1])+expf(a[2]);}
+]=])
+file(WRITE "imports_none.cu" "__global__ void plain(float *a){a[0]=a[1]+1.0f;}")
+file(WRITE "imports_other.cu" [=[
+__global__ void other(float *a,double *b){a[0]=rsqrtf(a[0])+log1pf(a[1]);b[0]=exp(b[1]);}
+]=])
+execute_process(COMMAND "${compiler}" --outdir imports_batch --batch-size 3 --per-unit-math
+                --external-math --device-only imports_many.cu
+                --next-unit --external-math --device-only imports_none.cu
+                --next-unit --external-math --device-only imports_other.cu
+                COMMAND_ERROR_IS_FATAL ANY TIMEOUT 60)
+function(check_imports unit)
+  file(STRINGS "imports_batch/imports_${unit}.ptx" declarations REGEX "^[.]extern [.]func")
+  set(actual)
+  foreach(line IN LISTS declarations)
+    string(REGEX MATCH "gpucc_math_([a-z0-9_]+)" symbol "${line}")
+    list(APPEND actual "${CMAKE_MATCH_1}")
+  endforeach()
+  list(SORT actual)
+  if(NOT "${actual}" STREQUAL "${ARGN}")
+    message(FATAL_ERROR "unexpected external functions for ${unit}: ${actual}")
+  endif()
+endfunction()
+check_imports(many expf fast_expf logf tanhf)
+check_imports(none)
+check_imports(other exp log1pf rsqrtf)
+
 # Per-unit modes must follow the source across wave boundaries. In particular,
 # external declarations and contraction cannot leak into strict output.
 set(math_args)

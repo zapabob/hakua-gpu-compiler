@@ -43,7 +43,22 @@ struct Module {
     Error error;
 };
 struct Job { unsigned tu, fn; };
-struct Slice { unsigned size, ptxBytes, offset; bool usesExp64; Error error; };
+// Each emitter owns its dependency bits, including calls from inlined helpers.
+enum MathImport : unsigned { Exp64, TanhF, LogF, Log1pF, FastExpF, ExpF, RsqrtF, ImportCount };
+static_assert(ImportCount <= 32);
+__host__ __device__ inline const char* mathName(MathImport fn) {
+    switch (fn) {
+    case Exp64: return "exp";
+    case TanhF: return "tanhf";
+    case LogF: return "logf";
+    case Log1pF: return "log1pf";
+    case FastExpF: return "fast_expf";
+    case ExpF: return "expf";
+    case RsqrtF: return "rsqrtf";
+    default: return "";
+    }
+}
+struct Slice { unsigned size, ptxBytes, offset, imports; Error error; };
 struct Cursor {
     TokenStreamSoA ts;
     Error* error;
@@ -532,9 +547,11 @@ struct Emitter : Cursor {
     unsigned scopeBase, inlineDepth, returnReg, returnLabel;
     unsigned guardedDepth;
     unsigned divergentDepth, changedPointers;
+    unsigned breakStack[8], continueStack[8], breakDepth, continueDepth;
     bool kernelExit;
     struct Product { unsigned reg, left, right, begin, end; } product;
-    bool emitHost, usesExp64;
+    bool emitHost;
+    unsigned imports;
     Variable vars[MaxVars];
 
     __device__ void ch(char c) {
@@ -962,7 +979,7 @@ struct Emitter : Cursor {
             require(TK_RPAREN,"expected end of exp argument");
             unsigned r=fresh();
             write("{ .param .b64 arg, result;\nst.param.b64 [arg], "); reg(a.reg,'d'); finish();
-            usesExp64=true;
+            imports |= 1u << Exp64;
             write("call (result), gpucc_math_exp, (arg);\nld.param.b64 ");
             reg(r,'d'); write(", [result];\n}\n");
             return {Double,r};
@@ -981,8 +998,11 @@ struct Emitter : Cursor {
                 write("{ .param .b32 arg, result;\n");
                 write("st.param.b32 [arg], "); reg(a.reg); finish();
                 write("call (result), gpucc_math_");
-                write(word(id,"rsqrtf")?"rsqrtf":word(id,"log1pf")?"log1pf":word(id,"tanhf")?"tanhf":word(id,"logf")?"logf":
-                      word(id,"__expf")?"fast_expf":"expf");
+                const auto fn = word(id,"rsqrtf") ? RsqrtF : word(id,"log1pf") ? Log1pF :
+                                word(id,"tanhf") ? TanhF : word(id,"logf") ? LogF :
+                                word(id,"__expf") ? FastExpF : ExpF;
+                imports |= 1u << fn;
+                write(mathName(fn));
                 write(", (arg);\nld.param.b32 "); reg(r); write(", [result];\n}\n");
             } else if (word(id,"tanhf")) {
                 // Hardware tanh has visible error after squaring a capped
@@ -1369,6 +1389,22 @@ struct Emitter : Cursor {
             write(a.type==Double?"neg.f64 ":wide(a.type)?"neg.s64 ":a.type==Float ? "neg.f32 " : "neg.s32 "); reg(r,bank(a.type)); comma(a.reg,a.type); finish();
             return {a.type,r};
         }
+        if (fn->role!=Launcher && take(TK_TILDE)) {
+            Value a=expression(9,depth+1);
+            if (floating(a.type) || a.type>=U8) { fail("bitwise not requires integer"); return {}; }
+            unsigned r=fresh();
+            write(wide(a.type)?"not.b64 ":"not.b32 "); reg(r,bank(a.type)); comma(a.reg,a.type); finish();
+            return {a.type,r};
+        }
+        if (fn->role!=Launcher && take(TK_BANG)) {
+            Value a=expression(9,depth+1);
+            if (a.type>=U8) { fail("logical not requires scalar"); return {}; }
+            unsigned r=fresh(), p=fresh();
+            write("setp.eq"); write(suffix(a.type)); ch(' '); reg(p,'p'); comma(a.reg,a.type);
+            write(floating(a.type)?", 0.0;\n":", 0;\n");
+            write("selp.u32 "); reg(r); write(", 1, 0, "); reg(p,'p'); finish();
+            return {Int,r};
+        }
         if (kind()==TK_FLOAT || kind()==TK_INT) return literal();
         if (fn->role!=Launcher && (kind()==TK_INT_KW || kind()==TK_UNSIGNED ||
                                    kind()==TK_FLOAT_KW || kind()==TK_DOUBLE)) {
@@ -1504,13 +1540,14 @@ struct Emitter : Cursor {
         return {v->decl.type==U8 || v->decl.type==I8 || v->decl.type==U16?Int:v->decl.type,r};
     }
     __device__ int precedence(unsigned op) {
-        if (op==TK_STAR || op==TK_SLASH || op==TK_PERCENT) return 8;
-        if (op==TK_PLUS || op==TK_MINUS) return 7;
+        if (op==TK_STAR || op==TK_SLASH || op==TK_PERCENT) return 9;
+        if (op==TK_PLUS || op==TK_MINUS) return 8;
         // The lexer represents a launch terminator as TK_SHR followed by TK_GT.
-        if (op==TK_SHR || op==TK_SHL) return fn->role==Launcher ? -1 : 6;
-        if (op>=TK_LT && op<=TK_GE) return 5;
-        if (op==TK_EQ || op==TK_NE) return 4;
-        if (op==TK_AMP) return 3;
+        if (op==TK_SHR || op==TK_SHL) return fn->role==Launcher ? -1 : 7;
+        if (op>=TK_LT && op<=TK_GE) return 6;
+        if (op==TK_EQ || op==TK_NE) return 5;
+        if (op==TK_AMP) return 4;
+        if (fn->role!=Launcher && op==TK_CARET) return 3;
         if (fn->role!=Launcher && op==TK_PIPE) return 2;
         if (fn->role!=Launcher && op==TK_LAND) return 1;
         if (fn->role!=Launcher && op==TK_LOR) return 0;
@@ -1523,7 +1560,7 @@ struct Emitter : Cursor {
     }
     __device__ Value binary(unsigned op, Value a, Value b) {
         bool shift=op==TK_SHL || op==TK_SHR;
-        if ((shift || op==TK_AMP || op==TK_PIPE) && (fn->role==Launcher || floating(a.type) || floating(b.type))) {
+        if ((shift || op==TK_AMP || op==TK_CARET || op==TK_PIPE) && (fn->role==Launcher || floating(a.type) || floating(b.type))) {
             fail("bit operations require device integers");
             return {};
         }
@@ -1541,7 +1578,7 @@ struct Emitter : Cursor {
         Type t=shift?a.type:arithmetic_type(a.type,b.type);
         a=convert(a,t); b=convert(b,shift?UInt:t);
         unsigned r=fresh();
-        bool compare=precedence(op)==4 || precedence(op)==5;
+        bool compare=precedence(op)==5 || precedence(op)==6;
         unsigned begin=used;
         if (compare) {
             write("setp.");
@@ -1549,13 +1586,13 @@ struct Emitter : Cursor {
                   op==TK_GE ? "ge" : op==TK_EQ ? "eq" : floating(t) ? "neu" : "ne");
         } else {
             if (op==TK_PERCENT && floating(t)) fail("floating point remainder is unsupported");
-            write(op==TK_PIPE?"or":op==TK_AMP?"and":op==TK_SHL?"shl":op==TK_SHR?"shr":
+            write(op==TK_PIPE?"or":op==TK_CARET?"xor":op==TK_AMP?"and":op==TK_SHL?"shl":op==TK_SHR?"shr":
                   op==TK_PLUS ? (floating(t) ? "add.rn" : "add") :
                   op==TK_MINUS ? (floating(t) ? "sub.rn" : "sub") :
                   op==TK_STAR ? (floating(t) ? "mul.rn" : "mul.lo") :
                   op==TK_SLASH ? (floating(t) ? "div.rn" : "div") : "rem");
         }
-        write(op==TK_SHL || op==TK_AMP || op==TK_PIPE ? (wide(t)?".b64":".b32") : suffix(t));
+        write(op==TK_SHL || op==TK_AMP || op==TK_CARET || op==TK_PIPE ? (wide(t)?".b64":".b32") : suffix(t));
         ch(' '); reg(r,compare?'p':bank(t)); comma(a.reg,a.type); comma(b.reg,b.type); finish();
         if (op==TK_STAR && floating(t)) product={r,a.reg,b.reg,begin,used};
         if (compare) {
@@ -1569,7 +1606,7 @@ struct Emitter : Cursor {
         Value a{};
         // Keep a named pointer out of integer arithmetic. Only consume
         // these three tokens together at equality precedence.
-        if (fn->role!=Launcher && pos+2<end && minPrec<=4 &&
+        if (fn->role!=Launcher && pos+2<end && minPrec<=5 &&
             (ts.d_kind[pos+1]==TK_EQ || ts.d_kind[pos+1]==TK_NE) &&
             (word(pos,"nullptr") || word(pos+2,"nullptr"))) {
             unsigned id=word(pos,"nullptr")?pos+2:pos;
@@ -1577,7 +1614,7 @@ struct Emitter : Cursor {
             if (!ptr || ptr->decl.space!=Global) { fail("nullptr comparison requires a pointer"); return {}; }
             unsigned op=ts.d_kind[pos+1], r=fresh();
             pos+=3;
-            if (precedence(kind())>4) { fail("expected simple pointer comparison"); return {}; }
+            if (precedence(kind())>5) { fail("expected simple pointer comparison"); return {}; }
             write(op==TK_EQ?"setp.eq.u64 ":"setp.ne.u64 "); reg(r,'p'); comma(ptr->reg,U64); write(", 0;\n");
             write("selp.u32 "); reg(r); write(", 1, 0, "); reg(r,'p'); finish();
             a={Int,r};
@@ -1916,6 +1953,53 @@ struct Emitter : Cursor {
                 Value ns=convert(expression(0,depth+1),UInt);
                 require(TK_RPAREN,"expected one nanosleep argument");
                 write("nanosleep.u32 "); reg(ns.reg); finish();
+            } else if (word(id,"__gpucc_mma_m16n8k16_f16") || word(id,"__gpucc_mma_m16n8k16_f32")) {
+                // Warp-synchronous Tensor Core MMA (SM 80+ / SM 86 / SM 120).
+                // On Ampere RTX 30 series (SM 86), FP16 accumulate unlocks full 2x Tensor Core throughput.
+                if (module->sm<80) { fail("Tensor Core mma.sync m16n8k16 requires sm_80 or newer"); return; }
+                bool isF16=word(id,"__gpucc_mma_m16n8k16_f16");
+                unsigned dstId=identifier();
+                if (!ok()) return;
+                Variable* dst=lookup(dstId);
+                if (!dst || (dst->decl.space!=Local && dst->decl.space!=Global && dst->decl.space!=Shared) ||
+                    dst->decl.readonly || dst->decl.type!=(isF16?UInt:Float)) {
+                    fail("mma destination must be writable uint32_t or float array/pointer"); return;
+                }
+                unsigned a[4], b[2], c[4];
+                for (unsigned i=0;i<4;++i) {
+                    require(TK_COMMA,"expected mma A operand");
+                    a[i]=convert(expression(0,depth+1),UInt).reg;
+                }
+                for (unsigned i=0;i<2;++i) {
+                    require(TK_COMMA,"expected mma B operand");
+                    b[i]=convert(expression(0,depth+1),UInt).reg;
+                }
+                unsigned nc=isF16?2u:4u;
+                for (unsigned i=0;i<nc;++i) {
+                    require(TK_COMMA,"expected mma C operand");
+                    c[i]=convert(expression(0,depth+1),isF16?UInt:Float).reg;
+                }
+                require(TK_RPAREN,"expected ')' after mma arguments");
+                unsigned d[4];
+                for (unsigned i=0;i<nc;++i) d[i]=fresh();
+                write(isF16 ? "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {"
+                            : "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {");
+                for (unsigned i=0;i<nc;++i) { if (i) write(", "); reg(d[i]); }
+                write("}, {");
+                for (unsigned i=0;i<4;++i) { if (i) write(", "); reg(a[i]); }
+                write("}, {"); reg(b[0]); write(", "); reg(b[1]);
+                write("}, {");
+                for (unsigned i=0;i<nc;++i) { if (i) write(", "); reg(c[i]); }
+                write("};\n");
+                for (unsigned i=0;i<nc;++i) {
+                    unsigned addr=fresh();
+                    if (i==0) {
+                        write("mov.u64 "); reg(addr,'d'); write(", "); reg(dst->reg,'d'); finish();
+                    } else {
+                        write("add.u64 "); reg(addr,'d'); write(", "); reg(dst->reg,'d'); write(", "); number(i*4); finish();
+                    }
+                    memory_op(dst->decl,true); ch('['); reg(addr,'d'); write("]"); comma(d[i]); finish();
+                }
             } else {
                 helper_call(id,depth,true);
             }
@@ -1948,7 +2032,9 @@ struct Emitter : Cursor {
             return;
         }
         unsigned compound=take(TK_ADD_ASSIGN)?TK_PLUS:take(TK_SUB_ASSIGN)?TK_MINUS:
-                          take(TK_OR_ASSIGN)?TK_PIPE:take(TK_MUL_ASSIGN)?TK_STAR:take(TK_DIV_ASSIGN)?TK_SLASH:0;
+                          take(TK_OR_ASSIGN)?TK_PIPE:take(TK_AND_ASSIGN)?TK_AMP:
+                          take(TK_XOR_ASSIGN)?TK_CARET:take(TK_SHL_ASSIGN)?TK_SHL:
+                          take(TK_SHR_ASSIGN)?TK_SHR:take(TK_MUL_ASSIGN)?TK_STAR:take(TK_DIV_ASSIGN)?TK_SLASH:0;
         Value lhs{};
         if (compound) {
             // Reuse the address so a subscript is evaluated only once.
@@ -2032,7 +2118,11 @@ struct Emitter : Cursor {
         require(TK_RPAREN,"expected ')' after for update");
         jump(test);
         mark(body);
+        if (breakDepth>=8 || continueDepth>=8) { fail("loop nesting exceeds 8"); return; }
+        breakStack[breakDepth++]=done;
+        continueStack[continueDepth++]=update;
         statement(depth+1);
+        --breakDepth; --continueDepth;
         jump(update);
         mark(done);
         nvars=saved;
@@ -2111,9 +2201,9 @@ struct Emitter : Cursor {
         if (depth>8) fail("block nesting exceeds 8");
         if (!ok()) return;
         // Loop headers can diverge after the first iteration, even at depth zero.
-        bool loop=kind()==TK_FOR || kind()==TK_WHILE;
-        bool guarded=depth || loop;
-        bool divergentLoop=loop && !(kind()==TK_FOR && uniform_reduction());
+        bool loop=kind()==TK_FOR || kind()==TK_WHILE || kind()==TK_DO;
+        bool guarded=depth || loop || kind()==TK_SWITCH;
+        bool divergentLoop=(loop && !(kind()==TK_FOR && uniform_reduction())) || kind()==TK_SWITCH;
         divergentDepth+=divergentLoop;
         guardedDepth+=guarded;
         statementBody(depth);
@@ -2140,8 +2230,90 @@ struct Emitter : Cursor {
             mark(test);
             branch_if_zero(done);
             require(TK_RPAREN,"expected end of while condition");
+            if (breakDepth>=8 || continueDepth>=8) { fail("loop nesting exceeds 8"); return; }
+            breakStack[breakDepth++]=done;
+            continueStack[continueDepth++]=test;
             statement(depth+1);
+            --breakDepth; --continueDepth;
             jump(test);
+            mark(done);
+            nvars=saved;
+        } else if (take(TK_DO)) {
+            unsigned body=label++, test=label++, done=label++, saved=nvars;
+            if (breakDepth>=8 || continueDepth>=8) { fail("loop nesting exceeds 8"); return; }
+            breakStack[breakDepth++]=done;
+            continueStack[continueDepth++]=test;
+            mark(body);
+            statement(depth+1);
+            --breakDepth; --continueDepth;
+            mark(test);
+            require(TK_WHILE,"expected while after do body");
+            require(TK_LPAREN,"expected '(' after while");
+            branch_if_zero(done);
+            require(TK_RPAREN,"expected ')' after do-while condition");
+            require(TK_SEMI,"expected ';' after do-while");
+            jump(body);
+            mark(done);
+            nvars=saved;
+        } else if (take(TK_BREAK)) {
+            if (!breakDepth) { fail("break outside loop or switch"); return; }
+            require(TK_SEMI,"expected ';' after break");
+            jump(breakStack[breakDepth-1]);
+        } else if (take(TK_CONTINUE)) {
+            if (!continueDepth) { fail("continue outside loop"); return; }
+            require(TK_SEMI,"expected ';' after continue");
+            jump(continueStack[continueDepth-1]);
+        } else if (take(TK_SWITCH)) {
+            require(TK_LPAREN,"expected '(' after switch");
+            Value sel=expression(0,depth+1);
+            if (floating(sel.type) || sel.type>=U8) { fail("switch requires integer expression"); return; }
+            require(TK_RPAREN,"expected ')' after switch");
+            require(TK_LBRACE,"expected '{' after switch");
+            if (breakDepth>=8) { fail("switch nesting exceeds 8"); return; }
+            unsigned done=label++, curTest=label++, defaultLabel=0, saved=nvars;
+            bool hasCase=false;
+            breakStack[breakDepth++]=done;
+            jump(curTest);
+            while (pos<end && ok() && kind()!=TK_RBRACE) {
+                if (take(TK_CASE)) {
+                    bool neg=take(TK_MINUS);
+                    if (kind()!=TK_INT) { fail("expected integer case constant"); break; }
+                    uint64_t val=ts.d_val[pos++];
+                    if (neg) val=0ull-val;
+                    require(TK_COLON,"expected ':' after case");
+                    unsigned body=label++;
+                    if (hasCase) jump(body);
+                    hasCase=true;
+                    mark(curTest);
+                    curTest=label++;
+                    unsigned p=fresh();
+                    write("setp.ne"); write(suffix(sel.type)); ch(' '); reg(p,'p'); comma(sel.reg,sel.type);
+                    write(", ");
+                    if (wide(sel.type)) {
+                        write("0x");
+                        for (int shift=60;shift>=0;shift-=4) ch("0123456789abcdef"[(val>>shift)&15]);
+                    } else {
+                        if (sel.type==Int && (int)val<0) { ch('-'); number(0u-unsigned(val)); }
+                        else number(unsigned(val));
+                    }
+                    write(";\n@"); reg(p,'p'); write(" bra L"); number(curTest); finish();
+                    mark(body);
+                } else if (take(TK_DEFAULT)) {
+                    require(TK_COLON,"expected ':' after default");
+                    if (defaultLabel) { fail("duplicate default label"); break; }
+                    defaultLabel=label++;
+                    if (hasCase) jump(defaultLabel);
+                    hasCase=true;
+                    mark(defaultLabel);
+                } else {
+                    statement(depth+1);
+                }
+            }
+            require(TK_RBRACE,"expected '}' after switch");
+            --breakDepth;
+            jump(done);
+            mark(curTest);
+            if (defaultLabel) jump(defaultLabel);
             mark(done);
             nvars=saved;
         } else if (kind()==TK_INC || kind()==TK_DEC) {
@@ -2414,7 +2586,7 @@ static __global__ void emit_functions(TokenStreamSoA ts, const Module* module, c
     e.text=out+size_t(i)*SliceBytes;
     e.emitHost=emitHost;
     e.emit();
-    slices[i].usesExp64=e.usesExp64;
+    slices[i].imports=e.imports;
     slices[i].ptxBytes=emitHost && e.fn->role==Launcher ? 0 : e.used;
     if (emitHost && e.fn->role==Kernel && e.ok()) e.invoke();
     slices[i].size=e.used;

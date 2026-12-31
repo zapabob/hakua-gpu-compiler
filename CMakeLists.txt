@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.24)
-project(gpucc LANGUAGES CXX CUDA)
+project(gpucc LANGUAGES C CXX CUDA)
 add_executable(gpucc src/frontend.cu src/arch_d.cu src/main.cu src/ptx.cu src/cpp.cu)
+add_executable(gpucc-client src/gpucc_client.c)
+if(MSVC)
+  target_compile_definitions(gpucc-client PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
+endif()
 # Keep the compiler's headers available in nested and out-of-tree builds.
 # A dedicated directory avoids mixing them with generated project headers.
 file(GLOB_RECURSE gpucc_headers CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -116,11 +120,36 @@ if(BUILD_TESTING)
     add_test(NAME coff_overflow COMMAND coff_test)
     add_test(NAME cpp_subset COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
              -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_subset.cmake")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/enum-oracle")
+    add_test(NAME cpp_enum COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
+             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle_enum.cmake")
+    set_tests_properties(cpp_enum PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/enum-oracle")
+    add_test(NAME cpp_int64_enum COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
+             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_int64_enum.cmake")
     add_test(NAME cpp_vendor COMMAND "${CMAKE_COMMAND}" "-Dcompiler=$<TARGET_FILE:gpucc>"
              -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp_vendor.cmake")
     add_test(NAME win64_abi COMMAND "${CMAKE_COMMAND}"
       "-Dcompiler=$<TARGET_FILE:gpucc>" "-Dzstd=${GPUCC_ZSTD_DIR}"
       "-Dsqlite=${GPUCC_SQLITE_DIR}"
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/win64.cmake")
+    add_test(NAME win64_daemon COMMAND "${CMAKE_COMMAND}"
+      "-Dcompiler=$<TARGET_FILE:gpucc>" "-Dclient=$<TARGET_FILE:gpucc-client>"
+      "-Dsrc=${CMAKE_CURRENT_SOURCE_DIR}/tests"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/win64_daemon.cmake")
+    add_test(NAME multi_gpu_p2p COMMAND "${CMAKE_COMMAND}"
+      "-Dcompiler=$<TARGET_FILE:gpucc>"
+      "-Dsrc=${CMAKE_CURRENT_SOURCE_DIR}/tests"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/multi_gpu_p2p.cmake")
+    add_test(NAME ptx_control_tensorcore COMMAND "${CMAKE_COMMAND}"
+      "-Dcompiler=$<TARGET_FILE:gpucc>"
+      "-Dptxas=${CUDAToolkit_BIN_DIR}/ptxas${CMAKE_EXECUTABLE_SUFFIX}"
+      "-Dcuda_inc=${CUDAToolkit_INCLUDE_DIRS}"
+      "-Dcuda_lib=${CUDA_cuda_driver_LIBRARY}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/ptx_control_tensorcore.cmake")
+    add_test(NAME unified_c_cpp_cuda COMMAND "${CMAKE_COMMAND}"
+      "-Dcompiler=$<TARGET_FILE:gpucc>"
+      "-Dcuda_inc=${CUDAToolkit_INCLUDE_DIRS}"
+      "-Dcuda_lib=${CUDA_cuda_driver_LIBRARY}"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/unified_c_cpp_cuda.cmake")
   endif()
 endif()

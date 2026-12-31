@@ -41,22 +41,34 @@
         return Callback+ncb++;
     }
     __device__ void alias(bool usingForm) {
-        if (nalias==32 || ns) { fail("expected global callback alias"); return; }
+        if (nalias==AliasLimit) { fail("type alias table exhausted"); return; }
         unsigned id=0;
         if (usingForm) { id=ident(); need(TK_ASSIGN,"expected '=' in alias"); }
         bool ro=take(TK_CONST);
-        unsigned t=take(TK_VOID)?Void:scalar();
+        bool isVoid=take(TK_VOID);
+        unsigned t=isVoid?Void:scalar();
+        if (!isVoid && !t) { fail("expected alias type"); return; }
         t=stars(t,ro);
-        t=callbackType(t,id,!usingForm);
+        if (ro) { fail("top-level const alias unsupported"); return; }
+        if (startsCallback()) t=callbackType(t,id,!usingForm);
+        else {
+            if (!t) { fail("void alias unsupported"); return; }
+            if (!usingForm) id=ident();
+        }
         need(TK_SEMI,"expected ';' after alias");
-        for (unsigned i=0;i<nalias;++i) if (same(id,aliases[i].name)) fail("duplicate alias");
-        aliases[nalias++]={id,t};
+        for (unsigned i=0;i<nalias;++i) {
+            const auto& a=aliases[i];
+            if (!same(ns,a.scope) || !same(id,a.name)) continue;
+            if (a.type!=t) fail("conflicting type alias");
+            return;
+        }
+        aliases[nalias++]={id,t,ns};
     }
     __device__ unsigned target(unsigned t,const Node& n) {
         const Signature& sig=signatures[t-Callback];
         for (unsigned i=0;i<nfunc;++i) {
             const Function& f=funcs[i];
-            if (f.escaping || f.owner || f.specialization || !same(f.ns,n.left) || !same(f.name,n.value) ||
+            if (f.escaping || f.returnsRef || f.owner || f.specialization || !same(f.ns,n.left) || !same(f.name,n.value) ||
                 f.type!=sig.result || f.count!=sig.count) continue;
             unsigned j=0;
             while (j<f.count && !f.params[j].ref && f.params[j].type==sig.args[j]) ++j;
@@ -517,7 +529,7 @@
             unsigned match=Functions;
             for (unsigned i=0;i<nfunc;++i) {
                 const Function& f=funcs[i];
-                if (f.escaping || f.owner || f.specialization || !same(f.name,nodes[x].value) || !same(f.ns,nodes[x].left)) continue;
+                if (f.escaping || f.returnsRef || f.owner || f.specialization || !same(f.name,nodes[x].value) || !same(f.ns,nodes[x].left)) continue;
                 if (match!=Functions) fail("auto requires a unique function");
                 match=i;
             }
@@ -528,8 +540,8 @@
             for (unsigned j=0;j<f.count;++j) sig.args[j]=f.params[j].type;
             t=intern(sig); x=convert(t,x);
         }
-        if ((!numeric(t) && !pointer(t) && !callback(t)) || (star && !pointer(t) && !callback(t)) ||
-            (ref && (!numeric(t) || (!ro && !nodes[x].lvalue)))) {
+        if ((!numeric(t) && !scoped(t) && !pointer(t) && !callback(t)) || (star && !pointer(t) && !callback(t)) ||
+            (ref && ((!numeric(t) && !scoped(t)) || (!ro && !nodes[x].lvalue)))) {
             fail("unsupported auto initializer"); return;
         }
         if (star && ro && pointer(t)) {
