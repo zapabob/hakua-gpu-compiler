@@ -196,6 +196,57 @@ int main(int argc, char** argv) {
     verify(x,std::vector<U64>{0,base+64,1ull<<63,1ull<<63,5,(1ull<<48)+5,
                              (1ull<<48)+1,1ull<<48},"64-bit atomics");
     verify(y,std::vector<long long>{4294967296ll,0,-4294967297ll},"signed extrema");
+    for (unsigned lanes : {16u,32u}) {
+        unsigned mask=lanes==32 ? 0xffffffffu : 0xffffu;
+        std::vector<unsigned> votes(256,0xdeadbeefu);
+        DRIVER(cuMemsetD32(out,0xdeadbeefu,256));
+        void* args[]={&out,&mask};
+        run(module,"warp_votes",1,1,lanes,1,args);
+        for (unsigned lane=0;lane<lanes;++lane) {
+            votes[lane]=mask;
+            votes[32+lane]=mask & 0xaaaaaaaau;
+            votes[64+lane]=lanes==32;
+            votes[96+lane]=lanes==16;
+            votes[128+lane]=votes[160+lane]=mask & (0x11111111u << (lane%4));
+            votes[192+lane]=1;
+            votes[224+lane]=mask & 0xffff0000u;
+        }
+        verify(out,votes,"warp votes and 32/64-bit match masks");
+    }
+    run(module,"warp_rank",1,1,32,1,values);
+    std::vector<unsigned> ranks(256);
+    for (unsigned i=0;i<32;++i) {
+        ranks[i]=i%4;
+        ranks[i+32]=i/4;
+        ranks[i+64]=i ? i+1 : 0;
+        ranks[i+96]=i ? 31-i : 32;
+        ranks[i+128]=i ? 1u<<(31-i) : 0;
+        ranks[i+160]=i ? 33+i : 0;
+        ranks[i+192]=i ? 31-i : 64;
+        ranks[i+224]=i ? i+1+(1u<<(31-i)) : 0;
+    }
+    verify(out,ranks,"warp group leaders, ranks and bit operations");
+    DRIVER(cuMemsetD32(out,0,256));
+    run(module,"block_votes",2,1,96,1,values);
+    std::vector<int> blocks(256);
+    for (int b=0;b<2;++b) {
+        for (int i=0;i<96;++i) blocks[b*128+i]=(i+32)%96+1+32;
+        blocks[b*128+96]=1-b;
+        blocks[b*128+97]=b;
+        blocks[b*128+98]=96;
+    }
+    verify(out,blocks,"block votes and shared memory visibility");
+    std::vector<unsigned> words{0,0x80000000u,1,0x7f800000u,0xff800000u,0x7fc00042u,0x7f800001u};
+    std::vector<U64> pairs64{0,1ull<<63,1,0x7ff0000000000000ull,0xfff0000000000000ull,
+                             0x7ff8000000000042ull,0x7ff0000000000001ull};
+    DRIVER(cuMemcpyHtoD(x,words.data(),words.size()*sizeof(unsigned)));
+    DRIVER(cuMemcpyHtoD(y,pairs64.data(),pairs64.size()*sizeof(U64)));
+    DRIVER(cuMemsetD32(x+7*sizeof(unsigned),0xdeadbeefu,7));
+    DRIVER(cuMemsetD32(y+7*sizeof(U64),0xdeadbeefu,14));
+    void* views[]={&x,&y};
+    run(module,"bit_views",1,1,7,1,views);
+    verify(x+7*sizeof(unsigned),words,"binary32 bit views");
+    verify(y+7*sizeof(U64),pairs64,"binary64 bit views");
     DRIVER(cuMemFree(out));
     DRIVER(cuMemFree(y));
     DRIVER(cuMemFree(x));

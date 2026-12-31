@@ -28,6 +28,31 @@ def test_registers_do_not_shadow_nvcc_inputs() -> None:
     assert '"l"(p), "r"(n)' in body
 
 
+def test_nonfinite_preserves_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, check: calls.append(cmd))
+    src = tmp_path / "verify_kernels.cu"
+    entry = Entry("nonfinite", src, tmp_path / "nonfinite.cu")
+    compile_entries("gpucc", tmp_path, [entry], tmp_path)
+    command, = calls
+    assert "--fp-strict" in command and "--external-math" not in command
+    assert "--device-entry=logits_nonfinite_kernel" in command
+    assert not any(arg.startswith("-D") for arg in command)
+    launch = "logits_nonfinite_kernel<<<grid,256,0,st>>>(x,n,per,flags);"
+    src.write_text("namespace strata::kernels {\nnamespace {\n"
+                   "__global__ void logits_nonfinite_kernel(const float* x,int n,int per,uint32_t* flags){\n"
+                   "flags[0]=0;\n}\n}\nvoid run(){"+launch+"}\n}\n")
+    module = MODULE.replace("k(", "logits_nonfinite_kernel(").replace(
+        "arg1)", "arg1, .param .b32 arg2, .param .u64 arg3)").replace(
+        "mov.u32 %r2, %tid.x;", "ld.param.b32 %r2, [arg2];\nld.param.u64 %d3, [arg3];")
+    outputs = render(entry, module)
+    assert launch in outputs[entry.output]
+    assert "using ::gpucc_nonfinite::logits_nonfinite_kernel;" in outputs[entry.output]
+    assert "flags[0]=0;" not in outputs[entry.output]
+    assert "flags[0]=0;" in outputs[entry.output.with_suffix(".reference.cuh")]
+    assert '"l"(flags)' in outputs[entry.output.with_suffix(".kernels.cu")]
+
+
 def test_reject_drift() -> None:
     with pytest.raises(ValueError):
         inline("k", "lr", "int p, int n", MODULE)
@@ -51,16 +76,27 @@ def test_cuda_job_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, check: calls.append(cmd))
     jobs = [Entry(g, tmp_path / (g + "_src.cu"), tmp_path / (g + ".cu"))
-            for g in ("gdn", "hy4", "gr", "ncx", "routing")]
+            for g in ("gdn", "hy4", "gr", "ncx", "routing", "elementwise", "nonfinite")]
     modules = compile_entries("gpucc", tmp_path, jobs, tmp_path)
     command, = calls
-    first, second, third = [i for i, flag in enumerate(command) if flag == "--next"]
-    whole, hy4 = command[:first], command[first+1:second]
-    ncx, routing = command[second+1:third], command[third+1:]
+    cuts = [-1, *(i for i, flag in enumerate(command) if flag == "--next"), len(command)]
+    whole, hy4, ncx, routing, elementwise, nonfinite = [
+        command[start + 1:end] for start, end in zip(cuts, cuts[1:])
+    ]
     assert "--device-only" in whole and "--outdir" in whole
     assert all(str(jobs[i].source) in whole for i in (0, 2))
     assert modules[jobs[0]].parent == modules[jobs[2]].parent
-    assert len(set(modules.values())) == 5
+    assert len(set(modules.values())) == len(jobs)
+    assert "--fp-strict" in nonfinite and "--external-math" not in nonfinite
+    assert [arg for arg in nonfinite if arg.startswith("--device-entry=")] == [
+        "--device-entry=logits_nonfinite_kernel"
+    ]
+    assert "--external-math" in elementwise and "--fp-strict" not in elementwise
+    assert [arg for arg in elementwise if arg.startswith("--device-helper=")] == [
+        "--device-helper=f16_from_f32", "--device-helper=bf16_from_f32",
+        "--device-helper=softplus_dev"
+    ]
+    assert not any(arg.startswith("--device-helper=") for arg in routing + nonfinite)
     assert "--fp-strict" in routing and "--external-math" not in routing
     assert "--external-math" in ncx and "--fp-strict" not in ncx
     assert [arg for arg in routing if arg.startswith("--device-entry=")] == [

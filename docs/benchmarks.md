@@ -1,5 +1,38 @@
 # Benchmarks
 
+## Parser workers under memory pressure
+
+GPUCC sizes the function queue using existing scratch capacity plus one
+third of the remaining device memory. Independent functions can run in
+multiple waves of complete blocks while preserving the selected lanes per
+warp. Split functions can still reduce the lane count to keep independent
+warps available. The minimum scratch reservation is 256 workers.
+
+Set `GPUCC_TRACE=1` to inspect blocks, lanes, workers and jobs separately.
+For reproducible constrained runs, `GPUCC_PARSE_MAX_WORKERS` accepts a
+decimal ceiling of at least 256. For example, a ceiling of 263 with
+`GPUCC_PARSE_LPW=8` allows 16 blocks of 16 workers, subject to queue size
+and the hardware limit. This ceiling applies to the parser queue only.
+
+## Choosing a compiler GPU under memory pressure
+
+In a fresh PowerShell session with CUDA_VISIBLE_DEVICES unset, try
+
+```powershell
+$env:GPUCC_DEVICE_POLICY = 'headroom'
+& .\build-win\gpucc.exe --profile --cxx-backend=gpu -c tests\cpp_scalar_pairs.cpp -o pairs.obj
+Remove-Item Env:GPUCC_DEVICE_POLICY
+```
+
+This opt-in mode probes each device for a compatible compiler kernel image.
+It ranks free bytes minus 48 KiB per potential resident thread, keeping the
+first device on ties. This is an estimate. The driver can allocate differently
+and other processes can consume memory after the probe. Each probe may create
+a CUDA context that consumes memory until the process exits. Use elapsed
+process time to include this startup cost. A resident process chooses once.
+Setting CUDA_VISIBLE_DEVICES bypasses ranking and uses the first visible
+device as usual. The PTX target architecture remains independent.
+
 ## Comparing the Windows front end
 
 Save the baseline executable before rebuilding. Use the same device and

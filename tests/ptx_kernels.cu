@@ -1,4 +1,60 @@
+__global__ void bit_views(unsigned* words, unsigned long long* pairs) {
+    unsigned i=threadIdx.x;
+    float x=__uint_as_float(words[i]);
+    words[i+7]=__float_as_uint(__int_as_float(__float_as_int(x)));
+    pairs[i+7]=__double_as_longlong(__longlong_as_double(pairs[i]));
+}
+
+__global__ void block_votes(int* out) {
+    __shared__ int values[96];
+    unsigned i=threadIdx.x;
+    unsigned base=blockIdx.x*128;
+    values[i]=i+1;
+    int votes=__syncthreads_count(i%3==0);
+    out[base+i]=values[(i+32)%96]+votes;
+    int any=__syncthreads_or(i==65 && blockIdx.x==0);
+    int all=__syncthreads_and(i!=33 || blockIdx.x!=0);
+    int negative=__syncthreads_count(-7);
+    if (__syncthreads_or(i==95)) {
+        if (i==0) {
+            out[base+96]=any;
+            out[base+97]=all;
+            out[base+98]=negative;
+        }
+    }
+}
+
+__global__ void warp_votes(unsigned* out, unsigned mask) {
+    unsigned lane=threadIdx.x;
+    unsigned key=lane & 3u;
+    unsigned long long wideKey=((unsigned long long)key << 32) | 7ull;
+    out[lane]=__activemask();
+    out[32+lane]=__ballot_sync(mask, lane & 1u);
+    out[64+lane]=__any_sync(mask, lane==17);
+    out[96+lane]=__all_sync(mask, lane<16);
+    out[128+lane]=__match_any_sync(mask, key);
+    out[160+lane]=__match_any_sync(mask, wideKey);
+    out[192+lane]=__all_sync(mask, -1);
+    out[224+lane]=__ballot_sync(mask, lane>=16);
+}
+
 #define WIDTH 64
+
+__global__ void warp_rank(unsigned* out) {
+    unsigned lane=threadIdx.x;
+    unsigned group=__match_any_sync(0xffffffffu, lane & 3u);
+    unsigned lower=(1u<<lane)-1u;
+    unsigned bit=lane==0 ? 0u : 1u<<lane;
+    unsigned long long high=((unsigned long long)bit)<<32;
+    out[lane]=__ffs(group)-1;
+    out[32+lane]=__popc(group & lower);
+    out[64+lane]=__ffs(bit);
+    out[96+lane]=__clz(bit);
+    out[128+lane]=__brev(bit);
+    out[160+lane]=__ffsll(high);
+    out[192+lane]=__clzll(high);
+    out[224+lane]=__popcll(high | lower) + (unsigned)__brevll(high);
+}
 
 __device__ float scale_add(float a, float b, float gain) {
     return a * gain + b;

@@ -1,3 +1,4 @@
+#include "device_choice.hpp"
 #include "compiler_api.hpp"
 #include "ptx_api.hpp"
 #include "cpp_api.hpp"
@@ -43,6 +44,12 @@ static std::string resolve_builtin_inc() {
         exe[n] = '\0';
         std::filesystem::path dir = std::filesystem::path(exe).parent_path();
         std::error_code ec;
+        // Multi-config generators put the executable one level below the build root.
+        for (const auto& base : {dir, dir.parent_path()}) {
+            auto staged = base / "gpucc-include";
+            if (std::filesystem::is_regular_file(staged / "stddef.h", ec))
+                return staged.string();
+        }
         if (std::filesystem::is_directory(dir / ".." / "include", ec)) {
             return std::filesystem::weakly_canonical(dir / ".." / "include", ec).string();
         }
@@ -368,6 +375,51 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
 // ============================================================
 // Persistent GPU + Host State for Resident Daemon Mode
 // ============================================================
+// Probe the actual fat binary before considering a card for compilation.
+static __global__ void compiler_image_probe() {}
+
+static int init_compiler_device() {
+    int selected = 0;
+    const char* policy = getenv("GPUCC_DEVICE_POLICY");
+    if (policy && strcmp(policy, "headroom") == 0 && !getenv("CUDA_VISIBLE_DEVICES")) {
+        int count = 0;
+        CUDA_CHECK(cudaGetDeviceCount(&count));
+        bool found = false;
+        int64_t best = 0;
+        for (int i = 0; i < count; ++i) {
+            cudaDeviceProp p{};
+            cudaFuncAttributes attr{};
+            size_t available = 0, total = 0;
+            cudaError_t err = cudaGetDeviceProperties(&p, i);
+            if (err == cudaSuccess) err = cudaSetDevice(i);
+            if (err == cudaSuccess) err = cudaFuncGetAttributes(&attr, compiler_image_probe);
+            if (err == cudaSuccess) err = cudaMemGetInfo(&available, &total);
+            if (err != cudaSuccess) {
+                fprintf(stderr, "gpucc: skipping GPU %d: %s\n", i, cudaGetErrorString(err));
+                cudaGetLastError();
+                continue;
+            }
+            auto score = gpucc::headroom(available, p.multiProcessorCount, p.maxThreadsPerMultiProcessor);
+            fprintf(stderr, "gpucc: GPU %d (%s) free=%zu MiB estimated_headroom=%lld MiB\n",
+                    i, p.name, available >> 20, (long long)(score / 1048576));
+            if (!found || score > best) {
+                selected = i;
+                best = score;
+                found = true;
+            }
+        }
+        if (!found) {
+            fprintf(stderr, "gpucc: no usable CUDA compiler device\n");
+            exit(1);
+        }
+        fprintf(stderr, "gpucc: selected compiler GPU %d\n", selected);
+    }
+    CUDA_CHECK(cudaSetDevice(selected));
+    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, gpucc::stack_bytes));
+    (void)gpu_dev_info();
+    return selected;
+}
+
 struct DaemonState {
     DaemonVfsCache    vfs_cache;
     PersistentVfsSlab vfs_slab;
@@ -396,9 +448,7 @@ struct DaemonState {
     }
 
     void init_once() {
-        cudaFree(0);
-        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
-        (void)gpu_dev_info();
+        init_compiler_device();
         bool high_vram = (gpu_dev_info().vram_bytes >= (20ULL << 30));
         h_pinned_cap = high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024);
         CUDA_CHECK(cudaMallocHost(&h_pinned[0], h_pinned_cap));
@@ -567,11 +617,10 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
     // Cold-start overlap: start CUDA context init in background thread IN PARALLEL with HostVfsBuilder!
     std::thread cuda_init_thr;
+    int compiler_device = 0;
     if (!daemon) {
-        cuda_init_thr = std::thread([]() {
-            cudaFree(0);
-            CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
-            (void)gpu_dev_info();
+        cuda_init_thr = std::thread([&compiler_device]() {
+            compiler_device = init_compiler_device();
         });
     }
 
@@ -666,6 +715,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         // Join background CUDA init thread right before H2D upload!
         if (cuda_init_thr.joinable()) {
             cuda_init_thr.join();
+            // The current CUDA device is thread-local.
+            CUDA_CHECK(cudaSetDevice(compiler_device));
             // Reset wall_t0 to post-CUDA-init (matches baseline wall definition; proc_wall captures true cold start!)
             wall_t0 = std::chrono::high_resolution_clock::now();
             t0 = wall_t0;
@@ -859,6 +910,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         bg_reg_started = true;
         int n_slots = (num_waves > 1) ? 2 : 1;
         bg_reg_thr = std::thread([&]() {
+            CUDA_CHECK(cudaSetDevice(compiler_device));
             if (bg_pin_thr.joinable()) bg_pin_thr.join();
             for (int s = 0; s < n_slots; s++) {
                 if (h_pinned[s]) {

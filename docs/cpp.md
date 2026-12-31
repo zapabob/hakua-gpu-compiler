@@ -4,6 +4,11 @@ Choose the backend explicitly when a program depends on vendor headers or a
 native C++ ABI. The default GPU path and the optional host path both accept
 one C++ source. Failure in one path never starts the other.
 
+CMake copies the bundled headers to `gpucc-include` in the build tree.
+Keep that directory alongside the executable when moving a single-config
+build. With multi-config generators it can sit one directory above the
+executable. Set `GPUCC_INCLUDE_DIR` to override the header root explicitly.
+
 | Option | Translation | Typical use |
 | --- | --- | --- |
 | `--cxx-backend=gpu` (default) | GPU C++ subset and Arch D | Public multiple and virtual bases, scalar header templates, C linkage interop |

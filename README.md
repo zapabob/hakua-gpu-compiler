@@ -2,7 +2,7 @@
 
 # Hakua GPU Compiler
 
-[**Windows x64 · v0.2.2**](https://github.com/zapabob/hakua-gpu-compiler/releases/tag/v0.2.2) · [English](#english) · [日本語](#日本語) · [Quick start](#quick-start) · [Strata](docs/strata.md)
+[**Windows x64 · v0.2.3**](https://github.com/zapabob/hakua-gpu-compiler/releases/tag/v0.2.3) · [English](#english) · [日本語](#日本語) · [Quick start](#quick-start) · [Strata](docs/strata.md)
 
 ## English
 
@@ -14,11 +14,11 @@
 | [C++ subset](docs/cpp.md) | Native objects through the GPU C pipeline | x86-64 CPU |
 | [CUDA subset](docs/cuda.md) | PTX or a C++17 header with PTX and launch functions | SM 86 and SM 120 |
 
-### What changed in v0.2.2
+### What changed in v0.2.3
 
-- **C++ templates.** Independent function bodies with one or two scalar type parameters can run on 4 or 16 GPU workers. The parser checks signatures and overloads in declaration order. It falls back to ordered parsing when a body needs shared state or the batch exceeds the worker budget.
-- **Preprocessing.** GPUCC retains up to eight pieces of each short source interval, avoiding a second scan. The cache uses at most 8 MiB.
-- **CUDA and Strata.** Selected 32-bit and 64-bit atomic operations now work in kernels and device helpers. The optional [Strata integration](docs/strata.md) covers the bundled Zstd decoder, Qwen routing and split-engine tracing. MSVC and NVCC still compile the rest of the engine.
+- **Parallel compilation.** GPUCC indexes PTX signatures and packs output slices in parallel. Independent C functions retain their selected lanes per warp under memory pressure. See [worker limits and GPU selection](docs/benchmarks.md).
+- **CUDA.** Warp and block votes, bit casts and a signed integer subset of `constexpr` now work on the GPU. Constant expressions can size local and shared arrays.
+- **Strata.** The [optional integration](docs/strata.md) can compile non-finite logit detection alongside six other kernel groups. MSVC and NVCC still handle the rest. The latest unified build encountered NVCC failures before linking.
 
 ### Choosing a compilation path
 
@@ -32,11 +32,11 @@ The native C++ path supports selected templates, containers, inheritance and vir
 
 前処理、字句解析、構文解析、コード生成をGPUが担当します。ファイルの読み込み、ジョブの管理、システムリンカーの呼び出しはホスト側で行います。
 
-### v0.2.2の変更点
+### v0.2.3の変更点
 
-- **C++テンプレート**　独立した関数本体を、型引数が1つなら4通り、2つなら16通り並列に解析します。引数とオーバーロードは宣言順に検査します。共有状態に依存する場合やワーカー数の上限を超えた場合も、宣言順に解析します。
-- **前処理**　短いソース区間ごとに最大8個の分割結果をGPU上で再利用し、再走査を減らします。キャッシュの上限は8 MiBです。
-- **CUDAとStrata**　カーネルとデバイス関数で32・64ビットのアトミック演算の一部に対応しました。[Strata連携](docs/strata.md)では同梱のZstdデコーダー、Qwenのルーティング、分割エンジンの記録処理などを選択できます。残りのビルドにはMSVCとNVCCを使います。
+- **並列コンパイル**　PTXの関数シグネチャの検索と出力の結合を並列化しました。独立したC関数ではVRAMの空きに応じてブロック数を調整し、ワープ内のレーン数を維持します。[GPU選択と並列数の設定](docs/benchmarks.md)を参照してください。
+- **CUDA**　ワープ・ブロック単位の投票、ビット再解釈、符号付き整数の定数式に対応しました。ローカル配列と静的共有メモリの長さにも定数式を使えます。
+- **Strata**　[連携設定](docs/strata.md)で、非有限値を検出するカーネルを含む7グループをまとめて処理できます。残りの処理にはMSVCとNVCCが必要です。今回の統合ビルドではリンク前にNVCCのエラーが発生しました。
 
 ### コンパイル方法の選び方
 
@@ -87,6 +87,10 @@ echo $?  # 42
 ```
 
 ## Verification · 検証
+
+The v0.2.3 Windows build passed [31 tests](_docs/2026-12-31_Parser_Workers_Codex.md). The figures below are the v0.2.2 baseline.
+
+v0.2.3のWindows版は全31試験に合格しました。以下の速度は前版の測定値です。
 
 On an RTX 5060 Ti running Strata concurrently, the median warm compile of `cpp_scalar_pairs.cpp` fell from 412 to 345 ms against commit `281eee6`. Reversing the run order gave 415 and 341 ms. These figures cover one file. Each run excluded the first compile and measured four more.
 

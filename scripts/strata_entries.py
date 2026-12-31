@@ -9,6 +9,7 @@ from pathlib import Path
 
 # CUDA inline PTX constraints in source parameter order.
 GROUPS = {
+    "nonfinite": {"logits_nonfinite_kernel": "lrrl"},
     "split_trace": {
         "k_route_count": "lrl",
         "k_route_trace": "lrrlll",
@@ -119,7 +120,7 @@ def compile_entries(compiler: str, include: Path, entries: list[Entry], folder: 
     for entry in entries:
         group = entry.group
         sm = 120 if group == "ncx" else 86
-        maths = "--fp-strict" if group in ("routing", "split_trace") else "--external-math"
+        maths = "--fp-strict" if group in ("routing", "split_trace", "nonfinite") else "--external-math"
         flags = [maths, f"-arch=sm_{sm}", f"-I{include}", f"-I{entry.source.parent}"]
         if group in ("gdn", "gr"):
             flags.append("--device-only")
@@ -271,6 +272,7 @@ def render(args: Entry, module: str) -> dict[Path, str]:
               "routing": "namespace {",
               "split_trace": '#include "kernels.hpp"',
               "elementwise": "namespace strata::kernels {",
+              "nonfinite": "namespace strata::kernels {",
               "gr": "namespace strata::kernels {", "gdn": "namespace strata::kernels {"}[args.group]
     start = unique("^" + re.escape(anchor) + "$", source).start()
     source = source[:start] + include + source[start:]

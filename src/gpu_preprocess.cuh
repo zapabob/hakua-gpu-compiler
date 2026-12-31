@@ -10307,7 +10307,7 @@ __global__ void k_vfs_presplit_small_count(
     uint32_t* __restrict__ d_gap_sub_cnt,
     uint32_t* __restrict__ d_giant_gids,
     uint32_t* __restrict__ d_num_giants,
-    VfsSubChunk* __restrict__ cache)
+    VfsSubChunk* __restrict__ cache, uint32_t serial_limit)
 {
     uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= num_gaps) return;
@@ -10316,7 +10316,7 @@ __global__ void k_vfs_presplit_small_count(
     if (ge <= gs || (gflags & GAP_WS_ONLY)) { d_gap_sub_cnt[gid] = 0; return; }
     if (gflags & GAP_RAW_COPY_SAFE) { d_gap_sub_cnt[gid] = 1u; return; }
     uint32_t glen = ge - gs;
-    if (glen > 4096u) {
+    if (glen > serial_limit) {
         d_gap_sub_cnt[gid] = 0;
         d_giant_gids[atomicAdd(d_num_giants, 1u)] = gid;
         return;
@@ -10342,7 +10342,7 @@ __global__ void k_vfs_presplit_small_emit(
     uint32_t total_dirs, uint32_t num_gaps, uint32_t norm_tgt,
     const uint32_t* __restrict__ d_gap_sub_off,
     VfsSubChunk* __restrict__ d_subchunks,
-    const VfsSubChunk* __restrict__ cache)
+    const VfsSubChunk* __restrict__ cache, uint32_t serial_limit)
 {
     uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= num_gaps) return;
@@ -10355,7 +10355,7 @@ __global__ void k_vfs_presplit_small_emit(
         return;
     }
     uint32_t glen = ge - gs;
-    if (glen > 4096u) return;
+    if (glen > serial_limit) return;
     bool known_h = (gid < total_dirs);
     bool is_h    = (gflags & GAP_HAS_HEAVY) != 0;
     if (known_h && !is_h && glen <= norm_tgt) {
@@ -11826,9 +11826,14 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
         VfsSubChunk* gap_cache = num_vfs_gaps <= PP_GAP_CACHE_LIMIT
             ? C.gap_cache.ensure<VfsSubChunk>(num_vfs_gaps * PP_GAP_CACHE_PIECES) : nullptr;
         uint32_t ggrid = (num_vfs_gaps + gap_threads - 1u) / gap_threads;
+        // Amortise the tile scans over substantial inputs with too few
+        // independent gaps to hide the latency of long sequential scans.
+        // Count and emit must use the same partition to avoid double writes.
+        uint32_t serial_limit = gap_threads == 1 && vfs.data_size >= PP_GIANT_TILE_BYTES
+            ? 1024u : 4096u;
         k_vfs_presplit_small_count<<<ggrid, gap_threads>>>(
             vfs, d_dirs, d_owner_fid, d_fdir_s, d_fdir_e, d_fbase_nl, d_hbloom,
-            total_dirs, num_vfs_gaps, norm_tgt, d_gcnt, d_ggid, d_cnts + 6, gap_cache);
+            total_dirs, num_vfs_gaps, norm_tgt, d_gcnt, d_ggid, d_cnts + 6, gap_cache, serial_limit);
         uint32_t num_vfs_giants = 0;
         CUDA_CHECK(cudaMemcpy(&num_vfs_giants, d_cnts + 6, sizeof(uint32_t), cudaMemcpyDeviceToHost));
         if (tr0) cudaEventRecord(p0c[2]);
@@ -11891,7 +11896,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
         VfsSubChunk* d_vsub = C.vfs_subchunks.ensure<VfsSubChunk>(total_vfs_sub + 1);
         k_vfs_presplit_small_emit<<<ggrid, gap_threads>>>(
             vfs, d_dirs, d_owner_fid, d_fdir_s, d_fdir_e, d_fbase_nl, d_hbloom,
-            total_dirs, num_vfs_gaps, norm_tgt, d_goff, d_vsub, gap_cache);
+            total_dirs, num_vfs_gaps, norm_tgt, d_goff, d_vsub, gap_cache, serial_limit);
         if (tr0) cudaEventRecord(p0c[4]);
         if (total_gtiles > 0) {
             k_vfs_giant_tile_emit<<<total_gtiles, 128u>>>(

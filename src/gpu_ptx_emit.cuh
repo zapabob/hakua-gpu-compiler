@@ -31,11 +31,13 @@ struct Function {
 struct Error { unsigned at; char why[96]; };
 struct Module {
     Function functions[MaxFunctions];
-    unsigned count, kernels, sm;
+    unsigned count, kernels, sm, parallelSignatures;
     bool externalMath, strict, nvccLiterals, contract;
     unsigned intrinsics[16], nintrinsics;
     unsigned entryStart[16], duplicateEntry, shuffleAdapters[16], nadapters;
     unsigned constants[MaxVars], scopeEnd[MaxVars], nconstants;
+    unsigned namespaceBraces[128], namespaceCount;
+    bool namedExtraction;
     Error error;
 };
 struct Job { unsigned tu, fn; };
@@ -187,6 +189,24 @@ static __global__ void locate_entries(TokenStreamSoA ts, const TuDesc* tus, Modu
     for (unsigned offset=blockIdx.x*blockDim.x+threadIdx.x; offset<tu.tok_count;
          offset+=gridDim.x*blockDim.x) {
         unsigned i=tu.tok_start+offset;
+        if (ts.d_len[i]==9 && c.word(i,"namespace")) {
+            unsigned j=i+1;
+            if (j<c.end && ts.d_kind[j]==TK_IDENT) {
+                ++j;
+                while (j+2<c.end && ts.d_kind[j]==TK_COLON && ts.d_kind[j+1]==TK_COLON &&
+                       ts.d_kind[j+2]==TK_IDENT) j+=3;
+            }
+            if (j<c.end && ts.d_kind[j]==TK_LBRACE && ts.d_match[j]<c.end) {
+                unsigned slot=atomicAdd(&m->namespaceCount,1u);
+                if (slot<128) m->namespaceBraces[slot]=j;
+            }
+        }
+        if (ts.d_len[i]==9 && i+5<c.end && c.word(i,"constexpr") &&
+            ts.d_kind[i+1]==TK_INT_KW && ts.d_kind[i+2]==TK_IDENT &&
+            ts.d_kind[i+3]==TK_ASSIGN) {
+            unsigned slot=atomicAdd(&m->nconstants,1u);
+            if (slot<MaxVars) m->constants[slot]=i+2;
+        }
         if (ts.d_len[i]!=10) continue; // __device__ and __global__
         if (c.word(i,"__device__") && i+4<c.end && entries.helperMask) {
             unsigned type=i+1;
@@ -239,6 +259,62 @@ static __global__ void locate_entries(TokenStreamSoA ts, const TuDesc* tus, Modu
     }
 }
 
+// Only commit when signatures and matched bodies cover the entire TU.
+// Otherwise discard speculation and let the ordered parser diagnose it.
+static __device__ bool index_flat(Cursor c, Module* m, bool deviceOnly) {
+    __shared__ unsigned count, ends[MaxFunctions];
+    __shared__ Error errors[MaxFunctions];
+    unsigned lane=threadIdx.x;
+    if (!lane) count=0;
+    __syncthreads();
+    for (unsigned i=c.pos+lane;i<c.end;i+=blockDim.x) {
+        if (c.ts.d_kind[i]!=TK_RBRACE || c.ts.d_depth[i]!=1) continue;
+        unsigned slot=atomicAdd(&count,1u);
+        if (slot<MaxFunctions) ends[slot]=i;
+    }
+    __syncthreads();
+    if (count<2 || count>MaxFunctions) return false;
+    unsigned rank=0;
+    bool valid=true;
+    if (lane<count) {
+        unsigned end=ends[lane];
+        for (unsigned j=0;j<count;++j) {
+            if (ends[j]<end) {
+                ++rank;
+                if (ends[j]>=c.pos) c.pos=ends[j]+1;
+            }
+        }
+        errors[lane].why[0]=0;
+        c.error=&errors[lane];
+        Function& f=m->functions[rank];
+        valid=!deviceOnly || c.word(c.pos,"__global__") || c.word(c.pos,"__device__");
+        if (valid) {
+            c.signature(f);
+            valid=c.ok() && f.end==end;
+            if (!deviceOnly)
+                for (unsigned j=0;j<f.argc;++j) valid &= f.args[j].type<U8;
+            if (rank+1==count) valid &= c.kind()==TK_EOF;
+        }
+    }
+    bool parsed=__syncthreads_and(valid);
+    if (parsed && lane<count) {
+        for (unsigned j=0;j<lane;++j)
+            if (c.same(m->functions[lane].name,m->functions[j].name)) valid=false;
+    }
+    int kernels=__syncthreads_count(lane<count && m->functions[lane].role==Kernel);
+    if (!__syncthreads_and(valid) || !kernels) {
+        if (lane<count) m->functions[lane]=Function{};
+        __syncthreads();
+        return false;
+    }
+    if (!lane) {
+        m->count=count;
+        m->kernels=kernels;
+        m->parallelSignatures=count;
+    }
+    return true;
+}
+
 static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Module* m, bool deviceOnly, PtxEntries entries, int sm) {
     m+=blockIdx.x;
     const auto& tu=tus[blockIdx.x];
@@ -273,6 +349,7 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
         }
         __syncthreads();
         if (j) return;
+        m->namedExtraction=true;
         if (m->nintrinsics>16 || m->nadapters>16) { c.fail("too many inline intrinsics"); return; }
         if (m->duplicateEntry) { c.fail("duplicate device entry definition"); return; }
         for (unsigned i=0;i<entries.count;++i)
@@ -282,12 +359,13 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
         if (!m->kernels) c.fail("expected at least one named kernel");
         return;
     }
+    if (tu.tok_count>=32 && tu.tok_count<=32768 && index_flat(c,m,deviceOnly)) return;
+    if (threadIdx.x) return;
     unsigned templateParam=0;
     bool boolTemplate=false;
     while (c.ok() && c.kind()!=TK_EOF) {
         if (c.take(TK_SEMI)) { namespaceBody=false; continue; }
-        // Device extraction intentionally flattens namespaces. Retain only
-        // literal integer constants and reject ambiguous names at lookup.
+        // Keep initialisers lazy so unrelated host declarations need no evaluation.
         if (deviceOnly && !c.word(c.pos,"__global__") && !c.word(c.pos,"__device__")) {
             if (c.match("namespace")) {
                 namespaceBody=true;
@@ -312,7 +390,7 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
             } else if (c.match("constexpr")) {
                 if (c.take(TK_INT_KW) && c.kind()==TK_IDENT) {
                     unsigned id=c.pos++;
-                    if (c.take(TK_ASSIGN) && c.take(TK_INT) && c.take(TK_SEMI)) {
+                    if (c.take(TK_ASSIGN)) {
                         if (m->nconstants==MaxVars) { c.fail("too many constants"); return; }
                         m->scopeEnd[m->nconstants]=scopes[level];
                         m->constants[m->nconstants++]=id;
@@ -370,20 +448,24 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
 
 // One block per potential function scans its body cooperatively. Only
 // small summaries cross PCIe. The full declaration tables stay on device.
-struct ModuleInfo { unsigned count, kernels, dynamic; Error error; };
+struct ModuleInfo { unsigned count, kernels, dynamic, parallelSignatures; Error error; };
 static __global__ void prepare_functions(TokenStreamSoA ts,Module* modules,Job* jobs,ModuleInfo* info) {
     unsigned tu=blockIdx.y, fn=blockIdx.x;
     Module& m=modules[tu];
     if (!fn && !threadIdx.x) {
         info[tu].count=m.count;
         info[tu].kernels=m.kernels;
+        info[tu].parallelSignatures=m.parallelSignatures;
         info[tu].error=m.error;
     }
     if (m.error.why[0] || fn>=m.count) return;
-    if (!threadIdx.x) {
-        unsigned index=fn;
-        for (unsigned j=0;j<tu;++j) index+=modules[j].count;
-        jobs[index]={tu,fn};
+    // One warp per TU builds its contiguous job range in source order.
+    if (!fn && threadIdx.x<32) {
+        unsigned lane=threadIdx.x, base=0;
+        for (unsigned j=lane;j<tu;j+=32) base+=modules[j].count;
+        for (int step=16;step;step/=2) base+=__shfl_down_sync(0xffffffffu,base,step);
+        base=__shfl_sync(0xffffffffu,base,0);
+        for (unsigned j=lane;j<m.count;j+=32) jobs[base+j]={tu,j};
     }
     Function& f=m.functions[fn];
     if (f.role!=Kernel) return;
@@ -416,6 +498,8 @@ struct Emitter : Cursor {
     char* text;
     unsigned used, nextReg, nvars, label, sharedBytes;
     unsigned scopeBase, inlineDepth, returnReg, returnLabel;
+    unsigned guardedDepth;
+    bool kernelExit;
     struct Product { unsigned reg, left, right, begin, end; } product;
     bool emitHost, usesExp64;
     Variable vars[MaxVars];
@@ -644,6 +728,118 @@ struct Emitter : Cursor {
     }
     __device__ Value call(unsigned id, unsigned depth) {
         if (auto op=atomicOp(id)) return atomicCall(id,op,depth);
+        Type from=Void, to=Void;
+        if (word(id,"__float_as_uint")) { from=Float; to=UInt; }
+        else if (word(id,"__float_as_int")) { from=Float; to=Int; }
+        else if (word(id,"__int_as_float")) { from=Int; to=Float; }
+        else if (word(id,"__uint_as_float")) { from=UInt; to=Float; }
+        else if (word(id,"__double_as_longlong")) { from=Double; to=I64; }
+        else if (word(id,"__longlong_as_double")) { from=I64; to=Double; }
+        if (from!=Void) {
+            Value v=expression(0,depth+1);
+            require(TK_RPAREN,"expected one bit reinterpretation argument");
+            if (!ok()) return {};
+            // Apply argument conversion only. The result aliases the same
+            // untyped PTX register so NaN payloads and signed zero survive.
+            return {to,convert(v,from).reg};
+        }
+        bool countVotes=word(id,"__syncthreads_count");
+        bool anyVotes=word(id,"__syncthreads_or");
+        if (countVotes || anyVotes || word(id,"__syncthreads_and")) {
+            if (guardedDepth || kernelExit || fn->role!=Kernel) {
+                fail("block vote requires unconditional kernel execution");
+                return {};
+            }
+            Value v=expression(0,depth+1);
+            require(TK_RPAREN,"expected one block vote argument");
+            if (!ok()) return {};
+            if (v.type!=Int && v.type!=UInt) {
+                fail("block vote requires a 32-bit integer predicate");
+                return {};
+            }
+            unsigned p=fresh(), r=fresh();
+            write("setp.ne.u32 "); reg(p,'p'); comma(v.reg); write(", 0;\n");
+            write(countVotes?"bar.red.popc.u32 ":anyVotes?"bar.red.or.pred ":"bar.red.and.pred ");
+            reg(r,countVotes?'r':'p'); write(", 0, "); reg(p,'p'); finish();
+            if (!countVotes) {
+                write("selp.u32 "); reg(r); write(", 1, 0, "); reg(r,'p'); finish();
+            }
+            return {Int,r};
+        }
+        bool pop=word(id,"__popc") || word(id,"__popcll");
+        bool first=word(id,"__ffs") || word(id,"__ffsll");
+        bool reverse=word(id,"__brev") || word(id,"__brevll");
+        if (pop || first || reverse || word(id,"__clz") || word(id,"__clzll")) {
+            bool bits64=word(id,"__popcll") || word(id,"__ffsll") ||
+                        word(id,"__brevll") || word(id,"__clzll");
+            Value v=expression(0,depth+1);
+            require(TK_RPAREN,"expected one bit intrinsic argument");
+            if (!ok()) return {};
+            if (v.type!=Int && v.type!=UInt && v.type!=I64 && v.type!=U64) {
+                fail("bit intrinsic requires an integer"); return {};
+            }
+            Type t=bits64?U64:UInt;
+            v=convert(v,t);
+            unsigned r=fresh();
+            if (first || reverse) {
+                unsigned b=fresh();
+                write(bits64?"brev.b64 ":"brev.b32 "); reg(b,bank(t)); comma(v.reg,t); finish();
+                if (reverse) return {t,b};
+                v.reg=b;
+            }
+            write(pop?"popc":"clz"); write(bits64?".b64 ":".b32 ");
+            reg(r); comma(v.reg,t); finish();
+            if (first) {
+                // clz(brev(0)) is the operand width. CUDA ffs(0) returns zero.
+                unsigned p=fresh();
+                write("setp.eq.u32 "); reg(p,'p'); comma(r); write(bits64?", 64;\n":", 32;\n");
+                write("add.u32 "); reg(r); comma(r); write(", 1;\n");
+                write("selp.u32 "); reg(r); write(", 0"); comma(r); write(", "); reg(p,'p'); finish();
+            }
+            return {Int,r};
+        }
+        if (word(id,"__activemask")) {
+            require(TK_RPAREN,"expected empty activemask arguments");
+            unsigned r=fresh();
+            write("activemask.b32 "); reg(r); finish();
+            return {UInt,r};
+        }
+        bool ballot=word(id,"__ballot_sync"), any=word(id,"__any_sync");
+        bool matchAny=word(id,"__match_any_sync");
+        if (ballot || any || matchAny || word(id,"__all_sync")) {
+            Value mask=expression(0,depth+1);
+            require(TK_COMMA,"expected warp collective value");
+            Value v=expression(0,depth+1);
+            require(TK_RPAREN,"expected end of warp collective");
+            if (!ok()) return {};
+            if (mask.type!=Int && mask.type!=UInt) {
+                fail("warp mask requires a 32-bit integer"); return {};
+            }
+            unsigned r=fresh();
+            if (matchAny) {
+                if (v.type!=Int && v.type!=UInt && v.type!=I64 && v.type!=U64 && !floating(v.type)) {
+                    fail("unsupported warp match value"); return {};
+                }
+                write(wide(v.type)?"match.any.sync.b64 ":"match.any.sync.b32 ");
+                reg(r); comma(v.reg,v.type); comma(mask.reg); finish();
+                return {UInt,r};
+            }
+            if (v.type!=Int && v.type!=UInt) {
+                fail("warp vote requires a 32-bit integer predicate"); return {};
+            }
+            // CUDA votes treat every nonzero integer as true.
+            unsigned p=fresh();
+            write("setp.ne.u32 "); reg(p,'p'); comma(v.reg); write(", 0;\n");
+            if (ballot) {
+                write("vote.sync.ballot.b32 "); reg(r);
+            } else {
+                write(any?"vote.sync.any.pred ":"vote.sync.all.pred "); reg(r,'p');
+            }
+            write(", "); reg(p,'p'); comma(mask.reg); finish();
+            if (ballot) return {UInt,r};
+            write("selp.u32 "); reg(r); write(", 1, 0, "); reg(r,'p'); finish();
+            return {Int,r};
+        }
         if (word(id,"max") || word(id,"min")) {
             Value a=expression(0,depth+1);
             require(TK_COMMA,"expected second integer argument");
@@ -898,6 +1094,129 @@ struct Emitter : Cursor {
         fn=caller; pos=resume; end=limit; scopeBase=base; nvars=saved;
         return {callee->result==U16?Int:callee->result,result};
     }
+    // Flatten nested and C++17 qualified namespaces to the same path.
+    // Every enclosing brace must be a namespace (never a class or function).
+    __device__ int namespacePath(unsigned tok, unsigned* path) const {
+        int nesting=ts.d_depth[tok];
+        if (nesting<0 || nesting>16) return -1;
+        unsigned braces[16]={};
+        for (unsigned i=0;i<module->namespaceCount;++i) {
+            unsigned b=module->namespaceBraces[i];
+            int level=ts.d_depth[b];
+            if (level>=0 && level<nesting && b<tok && tok<ts.d_match[b]) braces[level]=b;
+        }
+        int size=0;
+        for (int i=0;i<nesting;++i) {
+            if (!braces[i]) return -1;
+            unsigned j=braces[i]-1;
+            // The namespace keyword itself represents an anonymous component.
+            if (!word(j,"namespace")) while (j>=3 && ts.d_kind[j-1]==TK_COLON &&
+                                             ts.d_kind[j-2]==TK_COLON) j-=3;
+            for (;j<braces[i];j+=3) {
+                if (size==16) return -1;
+                path[size++]=j;
+            }
+        }
+        return size;
+    }
+    __device__ __noinline__ unsigned namedConstant(unsigned id, unsigned context) {
+        // Large host headers need no complete index when a selected kernel
+        // uses only parameters and locals. Never search a truncated index.
+        if (module->nconstants>MaxVars) { fail("too many constants for named extraction"); return 0; }
+        unsigned use[16], decl[16], best=0;
+        int depth=-1, nearest=-1;
+        bool duplicate=false;
+        for (unsigned i=0;i<module->nconstants;++i) {
+            unsigned tok=module->constants[i];
+            if (tok>=context || !same(tok,id)) continue;
+            if (!module->namedExtraction) {
+                if (module->scopeEnd[i]<=context) continue;
+                if (best) duplicate=true;
+                best=tok;
+                continue;
+            }
+            if (module->namespaceCount>128) { fail("too many namespaces for named extraction"); return 0; }
+            if (depth<0) depth=namespacePath(context,use);
+            int n=namespacePath(tok,decl);
+            if (n<0 || n>depth || n<nearest) continue;
+            int k=0;
+            while (k<n && same(use[k],decl[k])) ++k;
+            if (k!=n) continue;
+            duplicate=n==nearest;
+            nearest=n;
+            best=tok;
+        }
+        if (duplicate) fail("ambiguous constant");
+        return best;
+    }
+    // Evaluate only referenced declarations. Resolve each dependency where
+    // its initialiser was declared, independent of the kernel's local names.
+    __device__ __noinline__ int constantExpr(unsigned context, int minPrec, unsigned depth, unsigned& budget) {
+        if (depth>24 || !budget) { fail("constant expression too complex"); return 0; }
+        --budget;
+        long long x=0;
+        if (take(TK_LPAREN)) {
+            x=constantExpr(context,0,depth+1,budget);
+            require(TK_RPAREN,"expected ')' in constant expression");
+        } else if (kind()==TK_PLUS || kind()==TK_MINUS) {
+            bool neg=kind()==TK_MINUS;
+            ++pos;
+            x=constantExpr(context,9,depth+1,budget);
+            if (neg) x=-x;
+        } else if (kind()==TK_INT) {
+            bool single=pos==context+2 && pos+1<end && ts.d_kind[pos+1]==TK_SEMI;
+            if (ts.d_val[pos]>INT32_MAX || (!single && (ts.d_flags[pos]&(TF_LONG|TF_LLONG|TF_UNSIGNED)))) {
+                fail("expected signed int in constant expression"); return 0;
+            }
+            x=ts.d_val[pos++];
+        } else if (kind()==TK_IDENT) {
+            if (context==fn->name) {
+                for (unsigned i=scopeBase;i<nvars;++i)
+                    if (same(vars[i].decl.name,pos)) { fail("nonconstant array size"); return 0; }
+            }
+            unsigned tok=namedConstant(pos,context);
+            if (!tok || same(context,pos)) { fail("unknown constant in initialiser"); return 0; }
+            unsigned resume=pos+1;
+            pos=tok+2;
+            x=constantExpr(tok,0,depth+1,budget);
+            require(TK_SEMI,"unsupported constant initialiser");
+            pos=resume;
+        } else { fail("unsupported constant initialiser"); return 0; }
+        while (ok()) {
+            if (x<INT32_MIN || x>INT32_MAX) { fail("constant expression overflow"); return 0; }
+            unsigned op=kind();
+            int prec=op==TK_PIPE?1:op==TK_AMP?2:op==TK_SHL || op==TK_SHR?3:
+                     op==TK_PLUS || op==TK_MINUS?4:op==TK_STAR || op==TK_SLASH || op==TK_PERCENT?5:-1;
+            if (prec<minPrec) break;
+            ++pos;
+            int y=constantExpr(context,prec+1,depth+1,budget);
+            if (!ok()) return 0;
+            if (op==TK_SLASH || op==TK_PERCENT) {
+                if (!y) { fail("constant division by zero"); return 0; }
+                if (x==INT32_MIN && y==-1) { fail("constant expression overflow"); return 0; }
+                x=op==TK_SLASH?x/y:x%y;
+            } else if (op==TK_SHL || op==TK_SHR) {
+                if (y<0 || y>=32 || x<0) { fail("invalid constant shift"); return 0; }
+                x=op==TK_SHL?x<<y:x>>y;
+            } else if (op==TK_PLUS) x+=y;
+            else if (op==TK_MINUS) x-=y;
+            else if (op==TK_STAR) x*=y;
+            else if (op==TK_AMP) x&=y;
+            else x|=y;
+        }
+        return int(x);
+    }
+    __device__ __noinline__ Value constantValue(unsigned tok) {
+        unsigned saved=pos, budget=256;
+        pos=tok+2;
+        int x=constantExpr(tok,0,0,budget);
+        require(TK_SEMI,"unsupported constant initialiser");
+        pos=saved;
+        if (!ok()) return {};
+        unsigned r=fresh();
+        write("mov.b32 "); reg(r); write(", "); number(unsigned(x)); finish();
+        return {Int,r};
+    }
     __device__ Value primary(unsigned depth) {
         if (take(TK_LPAREN)) {
             if (fn->role!=Launcher && (kind()==TK_LONG || kind()==TK_INT_KW ||
@@ -979,18 +1298,13 @@ struct Emitter : Cursor {
         }
         if (take(TK_DOT)) return special(id);
         if (take(TK_LPAREN)) return call(id,depth);
-        for (unsigned i=0;i<module->nconstants;++i) {
-            unsigned tok=module->constants[i];
-            if (tok>=fn->name || module->scopeEnd[i]<=fn->name || !same(tok,id)) continue;
-            for (unsigned j=i+1;j<module->nconstants;++j)
-                if (module->constants[j]<fn->name && module->scopeEnd[j]>fn->name && same(module->constants[j],id)) fail("ambiguous constant");
-            for (unsigned j=scopeBase;j<nvars;++j)
-                if (same(vars[j].decl.name,id)) fail("shadowed constant");
-            unsigned saved=pos;
-            pos=tok+2;
-            Value value=literal();
-            pos=saved;
-            return value;
+        if (module->nconstants) {
+            bool local=false;
+            for (unsigned i=scopeBase;i<nvars;++i)
+                if (same(vars[i].decl.name,id)) local=true;
+            unsigned tok=local?0:namedConstant(id,fn->name);
+            if (!ok()) return {};
+            if (tok) return constantValue(tok);
         }
         auto* v=lookup(id);
         if (!v) return {};
@@ -1088,7 +1402,9 @@ struct Emitter : Cursor {
                 write(op==TK_LAND?"setp.eq":"setp.ne"); write(suffix(a.type)); ch(' ');
                 reg(p,'p'); comma(a.reg,a.type); write(", 0;\n@"); reg(p,'p');
                 write(" bra L"); number(done); finish();
+                ++guardedDepth;
                 Value rhs=expression(precedence(op)+1,depth+1);
+                --guardedDepth;
                 if (floating(rhs.type) || rhs.type>=U8) { fail("expected integer logical operand"); return {}; }
                 write("setp.ne"); write(suffix(rhs.type)); ch(' '); reg(p,'p'); comma(rhs.reg,rhs.type); write(", 0;\n");
                 write("selp.u32 "); reg(r); write(", 1, 0, "); reg(p,'p'); finish();
@@ -1106,11 +1422,13 @@ struct Emitter : Cursor {
             unsigned otherwise=label++, assignTrue=label++, done=label++, p=fresh(), r=fresh();
             write("setp.eq"); write(suffix(a.type)); ch(' '); reg(p,'p'); comma(a.reg,a.type);
             write(", 0;\n@"); reg(p,'p'); write(" bra L"); number(otherwise); finish();
+            ++guardedDepth;
             Value yes=expression(0,depth+1);
             require(TK_COLON,"expected ':' after conditional arm");
             jump(assignTrue);
             mark(otherwise);
             Value no=expression(0,depth+1);
+            --guardedDepth;
             if (!ok()) return {};
             if (yes.type>=U8 || no.type>=U8) { fail("unsupported conditional type"); return {}; }
             Type t=arithmetic_type(yes.type,no.type);
@@ -1123,11 +1441,19 @@ struct Emitter : Cursor {
         }
         return a;
     }
+    __device__ uint64_t arrayExtent() {
+        if (kind()==TK_INT && pos+1<end && ts.d_kind[pos+1]==TK_RBRACK)
+            return ts.d_val[pos++];
+        unsigned budget=256;
+        int n=constantExpr(fn->name,0,0,budget);
+        return n>0?unsigned(n):0;
+    }
     __device__ void local_array(unsigned r,Type t,unsigned depth) {
-        if (kind()!=TK_INT || !ts.d_val[pos] || ts.d_val[pos]>4096/width(t)) {
+        uint64_t extent=arrayExtent();
+        if (!extent || extent>4096/width(t)) {
             fail("invalid local array size"); return;
         }
-        unsigned n=unsigned(ts.d_val[pos++]);
+        unsigned n=unsigned(extent);
         require(TK_RBRACK,"expected ']' after local size");
         write(wide(t)?".local .align 8 .b64 local":".local .align 4 .b32 local");
         number(r); ch('['); number(n); write("];\nmov.u64 "); reg(r,'d');
@@ -1214,8 +1540,7 @@ struct Emitter : Cursor {
             write("mov.u64 "); reg(r,'d'); write(", $gpucc_dynamic;\n");
         } else if (shared) {
             require(TK_LBRACK,"shared array needs a constant length");
-            if (kind()!=TK_INT) { fail("expected literal shared array size"); return; }
-            uint64_t n=ts.d_val[pos++];
+            uint64_t n=arrayExtent();
             unsigned size=width(t);
             sharedBytes=(sharedBytes+size-1)&~(size-1);
             if (!n || n>(49152-sharedBytes)/size) { fail("invalid static shared memory size"); return; }
@@ -1403,6 +1728,13 @@ struct Emitter : Cursor {
     __device__ __noinline__ void statement(unsigned depth) {
         if (depth>8) fail("block nesting exceeds 8");
         if (!ok()) return;
+        // Loop headers can diverge after the first iteration, even at depth zero.
+        bool guarded=depth || kind()==TK_FOR || kind()==TK_WHILE;
+        guardedDepth+=guarded;
+        statementBody(depth);
+        guardedDepth-=guarded;
+    }
+    __device__ __forceinline__ void statementBody(unsigned depth) {
         if (take(TK_SEMI)) return;
         if (kind()==TK_LPAREN && pos+2<end && ts.d_kind[pos+1]==TK_VOID &&
             ts.d_kind[pos+2]==TK_RPAREN) {
@@ -1475,6 +1807,7 @@ struct Emitter : Cursor {
             }
             mark(l);
         } else if (take(TK_RETURN)) {
+            if (fn->role==Kernel) kernelExit=true;
             if (fn->role==Helper) {
                 Value a=convert(expression(0,0),fn->result);
                 if (inlineDepth) move(returnReg,a);
@@ -1670,10 +2003,9 @@ struct Emitter : Cursor {
 };
 
 static __global__ void emit_functions(TokenStreamSoA ts, const Module* module, const Job* jobs,
-                                       Slice* slices, char* out, bool emitHost) {
-    // Branch-heavy recursive parsers in the same warp serialize divergent
-    // syntax. Give independent definitions independently scheduled warps.
-    unsigned i=blockIdx.x;
+                                       Slice* slices, char* out, unsigned* cursor, unsigned count, bool emitHost) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=count) return;
     module+=jobs[i].tu;
     Emitter e{};
     e.ts=ts;
@@ -1687,16 +2019,15 @@ static __global__ void emit_functions(TokenStreamSoA ts, const Module* module, c
     slices[i].ptxBytes=emitHost && e.fn->role==Launcher ? 0 : e.used;
     if (emitHost && e.fn->role==Kernel && e.ok()) e.invoke();
     slices[i].size=e.used;
+    slices[i].offset=atomicAdd(cursor,e.used);
 }
 
 // Compact sparse 64 KiB slices before the one bulk transfer. The order of
 // reservation is immaterial because host assembly follows the job table.
-static __global__ void pack_slices(Slice* slices,const char* text,char* packed,unsigned* cursor) {
+static __global__ void pack_slices(const Slice* slices,const char* text,char* packed) {
     unsigned i=blockIdx.x;
-    Slice& slice=slices[i];
-    if (!threadIdx.x) slice.offset=atomicAdd(cursor,slice.size);
-    __syncthreads();
-    for (unsigned j=threadIdx.x;j<slice.size;j+=blockDim.x)
+    const Slice& slice=slices[i];
+    for (unsigned j=blockIdx.y*blockDim.x+threadIdx.x;j<slice.size;j+=blockDim.x*gridDim.y)
         packed[slice.offset+j]=text[size_t(i)*SliceBytes+j];
 }
 } // namespace gpucc_ptx

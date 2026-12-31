@@ -40,6 +40,15 @@ foreach(lanes IN ITEMS 1 2 4 8)
   run(0 cl /nologo lane_driver.obj lane_queue.obj /Fe:lane_check.exe)
   run(0 ./lane_check.exe)
 endforeach()
+# Force a partially affordable grid regardless of the physical GPU's free
+# memory. Sixteen workers per block leave seven slots unusable.
+run(0 "${CMAKE_COMMAND}" -E env GPUCC_TRACE=1 GPUCC_PARSE_LPW=8 GPUCC_PARSE_MAX_WORKERS=263
+    "${compiler}" -c lane_queue.c -o capped_queue.obj)
+if(NOT trace MATCHES "blocks=16 warps=32 lanes/warp=8 workers=256 jobs=2048")
+  message(FATAL_ERROR "Unexpected capped GPU work distribution: ${trace}")
+endif()
+run(0 cl /nologo lane_driver.obj capped_queue.obj /Fe:capped_check.exe)
+run(0 ./capped_check.exe)
 run(0 dumpbin /ALL win64_min.obj)
 file(WRITE win64_min.dump "${output}")
 if(NOT output MATCHES "8664 machine" OR NOT output MATCHES "External +[|] main")

@@ -1,6 +1,6 @@
 # Hakua GPU Compiler 開発手順書
 
-2026-12-30 時点の基準は [v0.2.2](https://github.com/zapabob/hakua-gpu-compiler/releases/tag/v0.2.2)（main、4e01302）。Windows の実行ファイル名は gpucc.exe。開発はここで一時中断した。再開時は **Strata 併用中の RTX 3080 でコンパイル時間が延びる原因の切り分け** から始める。GPU 選択やスタック設定はまだ変更していない。
+2026-12-31 の基準は [v0.2.3](https://github.com/zapabob/hakua-gpu-compiler/releases/tag/v0.2.3)。GPU選択と並列数は [計測手順](benchmarks.md) を参照。Strata統合ビルドではNVCCの異常終了を切り分ける。
 
 ## 1. 作業状態を確認する
 
@@ -11,7 +11,7 @@ Set-Location C:\Dev\gpucc
 git status -sb
 git log -1 --decorate --oneline
 git remote -v
-git ls-remote origin refs/heads/main 'refs/tags/v0.2.2^{}'
+git ls-remote origin refs/heads/main 'refs/tags/v0.2.3^{}'
 Get-Process gpucc,ninja,nvcc,ctest,git,gh,strata -ErrorAction SilentlyContinue
 nvidia-smi --query-gpu=name,uuid,memory.free,utilization.gpu --format=csv
 ```

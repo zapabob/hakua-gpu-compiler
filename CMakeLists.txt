@@ -1,6 +1,13 @@
 cmake_minimum_required(VERSION 3.24)
 project(gpucc LANGUAGES CXX CUDA)
 add_executable(gpucc src/frontend.cu src/arch_d.cu src/main.cu src/ptx.cu src/cpp.cu)
+# Keep the compiler's headers available in nested and out-of-tree builds.
+# A dedicated directory avoids mixing them with generated project headers.
+file(GLOB_RECURSE gpucc_headers CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+     "${CMAKE_CURRENT_SOURCE_DIR}/include/*")
+foreach(header IN LISTS gpucc_headers)
+  configure_file("include/${header}" "${CMAKE_CURRENT_BINARY_DIR}/gpucc-include/${header}" COPYONLY)
+endforeach()
 set_target_properties(gpucc PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES)
 if(NOT WIN32)
   target_sources(gpucc PRIVATE src/arch_abc.cu)
@@ -19,6 +26,9 @@ if(BUILD_TESTING)
   add_executable(ptx_driver tests/ptx_driver.cpp)
   target_compile_features(ptx_driver PRIVATE cxx_std_17)
   target_link_libraries(ptx_driver PRIVATE CUDA::cuda_driver)
+  add_executable(strata_nonfinite EXCLUDE_FROM_ALL tests/strata_nonfinite.cpp)
+  target_compile_features(strata_nonfinite PRIVATE cxx_std_17)
+  target_link_libraries(strata_nonfinite PRIVATE CUDA::cuda_driver)
   add_executable(fp_reference tests/ieee754.cu)
   target_link_libraries(fp_reference PRIVATE CUDA::cuda_driver)
   target_compile_options(fp_reference PRIVATE --fmad=false --ftz=false --prec-div=true --prec-sqrt=true)

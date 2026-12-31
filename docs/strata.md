@@ -7,10 +7,53 @@ RMSNorm, Hy4 and NCX kernels for GPU compilation.
 The switch is per build directory. It never modifies the Strata checkout,
 compiler registration or global environment.
 
+## Check the nonfinite logits kernel separately
+
+From the compiler repository in VS x64 Developer PowerShell, use the
+single-configuration Windows build with tests enabled. GPUCC resolves
+`kNonfiniteBlocks` from the included header. The reference driver gets
+its expected block count independently from CMake. Both requested devices
+must be visible, or run only the command for the available architecture.
+
+```powershell
+cmake --build build-win --target gpucc strata_nonfinite -j1
+if ($LASTEXITCODE) { throw 'Build failed' }
+Push-Location build-win
+try {
+    foreach ($sm in 86,120) {
+        cmake -Dengine=C:/Dev/g246/engine "-Dsm=$sm" -P ../tests/strata_nonfinite.cmake
+        if ($LASTEXITCODE) { throw "Nonfinite check failed on SM $sm" }
+    }
+} finally { Pop-Location }
+```
+
+This checks five row lengths including partial and empty slices. It leaves
+the engine build unchanged.
+
+## Use GPUCC for nonfinite detection in Strata
+
+With a build of GPUCC that supports block votes and named header constants,
+add `-DGPUCC_STRATA_NONFINITE=ON` to the unified configuration below.
+The hook replaces the definition of `logits_nonfinite_kernel` in a build-local
+copy of `verify_kernels.cu`. Strata keeps its `logits_nonfinite_rows` entry
+point, grid, stream and error checks. GPUCC emits the selected PTX body.
+NVCC builds the launch registration, remaining kernels and inline PTX wrapper.
+
+```powershell
+cmake --build build-win/strata-unified --target gpucc_nonfinite_check -j1
+```
+
+The check calls the engine function on a non-default stream and compares
+all flags with both the original NVCC kernel and CPU exponent-bit checks.
+It runs on each visible SM 86 or 120 device and fails if neither is visible.
+For this group the generated files live in `gpucc-entries/nonfinite.*`.
+Reconfigure with `-DGPUCC_STRATA_NONFINITE=OFF` to restore the original
+translation unit. The source checkout is untouched.
+
 ## Build the decoder and check the real reader
 
 Use VS 2022 x64 Developer PowerShell with CMake 3.31, Ninja and CUDA 13.5
-on PATH. Start in the repository or the extracted Windows v0.2.2 ZIP.
+on PATH. Start in the repository or the extracted Windows v0.2.3 ZIP.
 For a ZIP, skip both compiler build commands and set
 `$compiler = (Resolve-Path bin/gpucc.exe).Path.Replace('\','/')` instead.
 Keep the matching bin, include, scripts and tests directories together.
@@ -261,6 +304,21 @@ $helper = Get-Content -Raw .\build-win\dual\gpuir-sm120\helper.json | ConvertFro
 $env:STRATA_NATIVE_HELPERS = 'gguf-preflight'
 $env:STRATA_NATIVE_HELPER_DIR = $helper.directory
 ```
+
+For the unified engine with all seven entry groups, add the following
+options to the configure command above, before building `strata`:
+
+```powershell
+  -DGPUCC_STRATA_GDN=ON -DGPUCC_STRATA_GR=ON -DGPUCC_STRATA_ELEMENTWISE=ON `
+  -DGPUCC_STRATA_ROUTING=ON -DGPUCC_STRATA_NONFINITE=ON
+```
+
+Keep `GPUCC_STRATA_ENTRIES=ON` for Hy4 and NCX. On the 0.20.1 source
+tree these seven groups produce 29 PTX entries under `gpucc-entries`.
+S2 and weighted RMSNorm have separate modules. To check the reader and
+stage the helper before the full link, run
+`cmake --build build-win/dual --target gpucc_strata_check gpuir_strata_helper -j1`.
+The remaining engine sources still need the host compiler and NVCC.
 
 The helper can be built separately with target `gpuir_strata_helper`.
 The stable integration requires exactly one selected function (`scalar_bytes`)

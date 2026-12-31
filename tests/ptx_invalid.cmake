@@ -13,6 +13,26 @@ function(reject source reason)
 endfunction()
 reject(ptx_bad.cu "requires --fp-strict" --fp-literals=nvcc)
 reject(ptx_bad.cu "missing kernel argument")
+set(vote_input "${CMAKE_CURRENT_BINARY_DIR}/bad_vote.cu")
+file(WRITE "${vote_input}" "__global__ void k(int* p){p[0]=__any_sync(1.0f,1);}")
+reject("${vote_input}" "warp mask requires a 32-bit integer")
+file(WRITE "${vote_input}" "__global__ void k(int* p){p[0]=__all_sync(1u,1ull);}")
+reject("${vote_input}" "warp vote requires a 32-bit integer predicate")
+file(WRITE "${vote_input}" "__global__ void k(int* p){p[0]=__activemask(1);}")
+reject("${vote_input}" "expected empty activemask arguments")
+file(WRITE "${vote_input}" "__global__ void k(int* p){p[0]=__popc(1.5f);}")
+reject("${vote_input}" "bit intrinsic requires an integer")
+foreach(body IN ITEMS
+    "if(threadIdx.x) p[0]=__syncthreads_or(1);"
+    "p[0]=threadIdx.x && __syncthreads_and(1);"
+    "p[0]=threadIdx.x ? 0 : __syncthreads_count(1);"
+    "while(__syncthreads_count(1)) p[0]=1;"
+    "if(threadIdx.x) return; p[0]=__syncthreads_and(1);")
+  file(WRITE "${vote_input}" "__global__ void k(int* p){${body}}")
+  reject("${vote_input}" "block vote requires unconditional kernel execution")
+endforeach()
+file(WRITE "${vote_input}" "__global__ void k(int* p){p[0]=__syncthreads_count(1.5f);}")
+reject("${vote_input}" "block vote requires a 32-bit integer predicate")
 reject(ptx_bad_store.cu "const-qualified")
 reject(ptx_kernels.cu "unsupported PTX architecture" -arch=sm_999)
 reject(ptx_kernels.cu "unsupported PTX architecture" --arch=sm_999)
@@ -74,6 +94,71 @@ file(WRITE "${input}" "void h(){constexpr int N=2;} __global__ void k(int* p){p[
 reject("${input}" "unknown variable" --device-only)
 file(WRITE "${input}" "namespace other {constexpr int N=2;} __global__ void k(int* p){p[0]=N;}")
 reject("${input}" "unknown variable" --device-only)
+reject("${input}" "unknown variable" --device-entry=k)
+file(WRITE "${input}" "void h(){constexpr int N=2;} __global__ void k(int* p){p[0]=N;}")
+reject("${input}" "unknown variable" --device-entry=k)
+file(WRITE "${input}" "constexpr int N=1; constexpr int N=2; __global__ void k(int* p){p[0]=N;}")
+reject("${input}" "ambiguous constant" --device-entry=k)
+file(WRITE "${input}" "__global__ void k(int* p){p[0]=N;} constexpr int N=9;")
+reject("${input}" "unknown variable" --device-entry=k)
+foreach(pair IN ITEMS "2147483647+1:overflow" "65536*65536:overflow"
+                      "2/(5-5):division by zero" "3%0:division by zero"
+                      "1<<32:invalid constant shift" "8>>-1:invalid constant shift"
+                      "N+1:unknown constant" "Later+1:unknown constant"
+                      "1?2:3:unsupported constant initialiser")
+  string(REGEX REPLACE ":[^:]+$" "" expr "${pair}")
+  string(REGEX REPLACE "^.*:" "" reason "${pair}")
+  file(WRITE "${input}" "constexpr int N=${expr}; constexpr int Later=3; __global__ void k(int* p){p[0]=N;}")
+  reject("${input}" "${reason}" --device-entry=k)
+endforeach()
+file(WRITE "${input}" "constexpr int N=4; __global__ void k(int N){int a[N+1];}")
+reject("${input}" "nonconstant array size" --device-only)
+file(WRITE "${input}" "constexpr int N=128; __global__ void k(){__shared__ int a[N*N];}")
+reject("${input}" "invalid static shared" --device-entry=k)
+file(WRITE "${input}" "constexpr int N=32; __global__ void k(){int a[N*N+1];}")
+reject("${input}" "invalid local array size" --device-only)
+set(unrelated "")
+foreach(i RANGE 0 64)
+  string(APPEND unrelated "constexpr int unused${i}=1+2;\n")
+endforeach()
+file(WRITE "${input}" "${unrelated}__global__ void k(int* p,int x){p[0]=x;}")
+execute_process(COMMAND "${compiler}" --device-entry=k "${input}" -o unused.ptx
+                RESULT_VARIABLE rc TIMEOUT 60)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "unreferenced host constants prevented kernel extraction")
+endif()
+file(WRITE "${input}" "${unrelated}__global__ void k(int* p){p[0]=unused0;}")
+reject("${input}" "too many constants" --device-entry=k)
+string(REPEAT "namespace unused {}\n" 129 unrelated)
+file(WRITE "${input}" "${unrelated}constexpr int N=1; __global__ void k(int* p){p[0]=N;}")
+reject("${input}" "too many namespaces" --device-entry=k)
+file(WRITE ns_constants.hpp [=[
+constexpr int N=7;
+constexpr int Base=3;
+constexpr int Scale=Base*7;
+namespace a::b {
+inline constexpr int Base=11;
+inline constexpr int N=(Scale<<3) + Base%6;
+}
+namespace other {inline constexpr int N=99;}
+struct X {static constexpr int N=88;};
+]=])
+file(WRITE "${input}" [=[
+#include "ns_constants.hpp"
+namespace a { namespace b { namespace {
+__global__ void k(int* p){p[0]=N;}
+__global__ void local(int* p){int N=241; p[0]=N;}
+}}}
+]=])
+execute_process(COMMAND "${compiler}" --device-entry=k --device-entry=local "${input}" -o ns_actual.ptx
+                RESULT_VARIABLE rc TIMEOUT 60)
+if(NOT rc EQUAL 0)
+  message(FATAL_ERROR "namespace constant extraction failed")
+endif()
+file(READ ns_actual.ptx ns_code)
+if(NOT ns_code MATCHES ", 173;" OR NOT ns_code MATCHES ", 241;" OR ns_code MATCHES ", (88|99|7);")
+  message(FATAL_ERROR "wrong namespace constant: ${ns_code}")
+endif()
 file(WRITE "${input}" "namespace a {__global__ void k(){}} namespace b {__global__ void k(){}}")
 reject("${input}" "duplicate function" --device-only)
 file(WRITE "${input}" [=[
@@ -121,6 +206,40 @@ if(NOT rc EQUAL 0 OR NOT entries STREQUAL ".entry reduce$4;.entry reduce$8" OR N
   message(FATAL_ERROR "unexpected specializations ${entries}")
 endif()
 
+# Cross both warp boundaries: 35 modules and up to 64 definitions per module.
+# Compare to a one-module wave to exercise different packing stripe counts.
+set(wide)
+foreach(i RANGE 0 34)
+  set(source "")
+  # Exercise dense emission with a partial final group on SM 86 and SM 120.
+  set(last 62)
+  if(i LESS 34)
+    set(last 63)
+  endif()
+  foreach(j RANGE 0 ${last})
+    string(APPEND source "__global__ void k${i}_${j}(int* p){p[threadIdx.x]=${j};}\n")
+  endforeach()
+  file(WRITE "wide_${i}.cu" "${source}")
+  list(APPEND wide "wide_${i}.cu")
+endforeach()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env GPUCC_TRACE=1 --
+                "${compiler}" --device-only --outdir wide_batch ${wide}
+                --next --device-only --outdir wide_ref --batch-size 1 ${wide}
+                RESULT_VARIABLE rc ERROR_VARIABLE trace TIMEOUT 120)
+if(NOT rc EQUAL 0 OR NOT trace MATCHES "parallel PTX signatures=2239/2239")
+  message(FATAL_ERROR "wide PTX batch failed: ${rc} ${trace}")
+endif()
+foreach(i RANGE 0 34)
+  file(READ "wide_batch/wide_${i}.ptx" actual)
+  file(READ "wide_ref/wide_${i}.ptx" expected)
+  if(NOT actual STREQUAL expected OR NOT actual MATCHES "[.]entry k${i}_0")
+    message(FATAL_ERROR "wide PTX module mismatch at ${i}")
+  endif()
+  if((i EQUAL 1 OR i EQUAL 33) AND NOT actual MATCHES "[.]entry k${i}_63")
+    message(FATAL_ERROR "missing last function at ${i}")
+  endif()
+endforeach()
+
 # Identical entry names in different translation units must not collide.
 set(batch)
 foreach(n IN ITEMS 11 22 33)
@@ -139,6 +258,22 @@ foreach(n IN ITEMS 11 22 33)
     message(FATAL_ERROR "Incorrect PTX module for ${n}")
   endif()
 endforeach()
+
+# Failed speculation must restore the ordered parser's error and argument state.
+set(first "__global__ void first(int *p){if(threadIdx.x){p[0]=1;}}")
+file(WRITE "${input}" "${first} __global__ void first(int *q){q[0]=2;}")
+reject("${input}" "duplicate function definition" --device-only)
+file(WRITE "${input}" "${first} __global__ void second(int *q,int *q){q[0]=2;}")
+reject("${input}" "duplicate parameter" --device-only)
+file(WRITE "${input}" "${first} constexpr int N=17; __global__ void second(int *q){q[0]=N;}")
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env GPUCC_TRACE=1 --
+                "${compiler}" --device-only "${input}" -o "${ptx}"
+                RESULT_VARIABLE rc ERROR_VARIABLE trace TIMEOUT 60)
+file(READ "${ptx}" fallback)
+if(NOT rc EQUAL 0 OR NOT trace MATCHES "parallel PTX signatures=0/2" OR
+   NOT fallback MATCHES ", 17;" OR NOT fallback MATCHES "[.]entry first")
+  message(FATAL_ERROR "ordered PTX fallback failed: ${rc} ${trace}")
+endif()
 
 file(WRITE "${input}" "__global__ void pick(int* p){ if(p) *p=1; } __global__ void other(){unsupported();}")
 reject("${input}" "requested device entry not found" --device-entry=absent)

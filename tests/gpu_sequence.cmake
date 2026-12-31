@@ -1,5 +1,15 @@
 include("${CMAKE_CURRENT_LIST_DIR}/cpp_test_common.cmake")
 
+# Check the installed layout independently of the compiler's legacy
+# source-tree fallback, which can mask missing headers in shallow builds.
+foreach(header IN ITEMS stddef.h cpp/numeric cpp/algorithm win64/stdio.h)
+  file(SHA256 "${src}/../include/${header}" expected)
+  file(SHA256 "gpucc-include/${header}" staged)
+  if(NOT expected STREQUAL staged)
+    message(FATAL_ERROR "Stale compiler header: ${header}")
+  endif()
+endforeach()
+
 # Exercise one resident context with four independent sets of flags.
 file(WRITE seq_input.c "int main(void){return VALUE;}\n")
 set(job1 -c -DVALUE=42 seq_input.c)
@@ -23,6 +33,27 @@ foreach(i IN ITEMS 1 5)
 endforeach()
 run(42 ./seq1.exe)
 run(17 ./seq5.exe)
+
+# Never widen the set of devices exposed by the test runner.
+run(0 "${CMAKE_COMMAND}" -E env GPUCC_DEVICE_POLICY=headroom --
+      "${compiler}" ${job1} -o policy.obj --next ${job2} -o policy_cpp.obj
+      --next ${job3} -o policy.ptx)
+if(DEFINED ENV{CUDA_VISIBLE_DEVICES})
+  if(log MATCHES "selected compiler GPU")
+    message(FATAL_ERROR "device policy overrode explicit visibility")
+  endif()
+else()
+  if(NOT log MATCHES "selected compiler GPU [0-9]+")
+    message(FATAL_ERROR "device selection missing: ${log}")
+  endif()
+endif()
+run(0 "${CMAKE_COMMAND}" -E compare_files policy.obj seq1.obj)
+run(0 "${CMAKE_COMMAND}" -E compare_files policy_cpp.obj seq2.obj)
+run(0 "${CMAKE_COMMAND}" -E compare_files policy.ptx seq3.ptx)
+run(0 "${CMAKE_COMMAND}" -E env GPUCC_DEVICE_POLICY=headroom --
+      "${compiler}" ${job2} -o policy_single.obj)
+run(0 "${CMAKE_COMMAND}" -E compare_files policy_single.obj seq2.obj)
+
 file(WRITE seq_guard.ptx "preserve")
 run(1 "${compiler}" ${job3} -o seq_guard.ptx --next)
 run(1 "${compiler}" --device-entry=absent "${src}/ptx_kernels.cu" -o seq_fail.ptx
@@ -103,6 +134,30 @@ run(0 "${compiler}" gap_macros.cu -o gap_macros.ptx --next gap_large.cu -o gap_l
       --next gap_plain.cu -o gap_plain.ptx)
 run(0 "${CMAKE_COMMAND}" -E compare_files gap_large.ptx gap_plain.ptx)
 run(0 "${CMAKE_COMMAND}" -E compare_files gap_macros.ptx gap_plain.ptx)
+
+# Keep intervals byte-exact on both LF and CRLF hosts. Compare the same
+# tokens across the small input and adaptive tile thresholds.
+file(WRITE gap_newline.txt "\n")
+file(SIZE gap_newline.txt newline_bytes)
+set(staged "#define SUM(a,b) ((a)+(b))\n__global__ void boundaries(int *out){\n")
+set(reference "__global__ void boundaries(int *out){\n")
+foreach(bytes IN ITEMS 1023 1024 1025 4095 4096 4097)
+  string(REPEAT " " 120 indent)
+  set(body "${indent}out[1]=SUM(1,2); /* ) #endif */ out[0]=SUM(${bytes},3);")
+  string(LENGTH "${body}" used)
+  math(EXPR remaining "${bytes}-${used}-${newline_bytes}")
+  string(REPEAT " " ${remaining} padding)
+  string(APPEND staged "#if 1\n${body}${padding}\n#endif\n")
+  string(APPEND reference "out[1]=((1)+(2)); out[0]=((${bytes})+(3));\n")
+endforeach()
+file(WRITE gap_staged.cu "${staged}}\n")
+string(REPEAT "/* padding */\n" 2500 tile_prefix)
+file(WRITE gap_tiled.cu "${tile_prefix}${staged}}\n")
+file(WRITE gap_reference.cu "${reference}}\n")
+run(0 "${compiler}" gap_staged.cu -o gap_staged.ptx --next gap_reference.cu -o gap_reference.ptx
+    --next gap_tiled.cu -o gap_tiled.ptx)
+run(0 "${CMAKE_COMMAND}" -E compare_files gap_staged.ptx gap_reference.ptx)
+run(0 "${CMAKE_COMMAND}" -E compare_files gap_tiled.ptx gap_reference.ptx)
 
 # Five copies of the range fixture exceed the speculative parser budget.
 # The ordered path must give each TU the same object as the single-file run.

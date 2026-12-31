@@ -16,6 +16,19 @@ To compile just selected kernels from a mixed CUDA file use
 This implies `--device-only`, also accepts `.hip.cpp` containing CUDA code
 and emits kernels in argument order. Missing and duplicate definitions fail.
 Only the selected definitions and recognized intrinsics are compiled.
+Named extraction also indexes preceding `constexpr int` declarations
+in source files and headers. Both extraction modes fold signed 32-bit
+integer expressions on the GPU, including references to earlier constants,
+parentheses, unary signs, arithmetic, remainder, shifts of nonnegative
+values, bitwise AND and OR. Local and static shared array lengths accept
+the same expressions. Evaluation rejects overflow, zero divisors and shift
+counts outside 0–31. The limits are 24 nested levels and 256 expression
+calls per use, including expanded dependencies.
+Unqualified lookup checks local bindings first, then the nearest matching
+namespace path. Nested and reopened namespaces, including `namespace a::b`,
+are supported. The index holds 64 candidate declarations and 128 namespace
+blocks per input, with up to 16 path components. Namespace aliases, using
+directives and general constant expression evaluation are outside this subset.
 Use `--device-helper=convert_bits` alongside `--device-entry=pack` to
 select a scalar-returning `__device__` function from the same preprocessed
 input, including headers. The GPU indexes helpers before kernels and
@@ -27,7 +40,16 @@ See [the Strata integration](strata.md) for examples and limits.
 
 For multiple `.cu` sources, pass `--outdir <dir>`. The GPU indexes definitions
 independently for each input and emits PTX 8.7 in parallel across functions
-and files. One 256-thread block per function packs the result for a bulk
+and files. For inputs with 32 to 32,768 tokens and no explicit selection,
+128 threads scan for top-level closing braces. Up to 64 independent signatures
+are parsed concurrently. The compiler checks body boundaries, duplicate names
+and full coverage before accepting the result. Other cases use the ordered
+parser, including declarations that depend on constants or template arguments.
+Set `GPUCC_TRACE=1` to see the accepted signature count per wave.
+One warp per input computes the range of jobs in declaration order.
+At 32 or more definitions per SM on average, eight threads per block emit
+independent definitions. Smaller batches isolate each definition in its own
+warp. Up to 16 blocks of 256 threads per function pack the result for a bulk
 transfer. The host restores declaration order and writes one module per input. `ptxas` is used for validation. See [the CUDA examples](../tests/ptx_kernels.cu) for the supported syntax.
 
 - Kernels use `__global__ void` with plain names, optionally `extern "C"`. Define scalar-returning `__device__` helpers before their callers. Overloads and recursion are unsupported.
@@ -44,6 +66,21 @@ transfer. The host restores declaration order and writes one module per input. `
   halves of a 64-bit value use identical lane controls and masks.
   Use 32-bit integral masks and an optional literal shuffle width
   of 1, 2, 4, 8, 16 or 32. All lanes named by the mask must participate.
+- Warp votes support `__activemask()`, `__ballot_sync`, `__any_sync`,
+  `__all_sync` and `__match_any_sync`. Supply a 32-bit integer mask and
+  integer vote predicate. Match compares 32- or 64-bit scalar bit patterns.
+  Each participating lane must be included in the supplied mask.
+  Integer mask operations include `__popc`, `__clz`, `__ffs`, `__brev`
+  and their `ll` variants. See `warp_rank` in the CUDA examples for
+  group leaders and zero-based ranks within a group.
+- At kernel scope, `__syncthreads_count`, `__syncthreads_or` and
+  `__syncthreads_and` accept 32-bit integer predicates. These operations
+  synchronise the entire block. The compiler conservatively rejects votes
+  in nested statements, loop headers, conditional arms, short-circuit
+  right operands, device helpers and after a possible kernel return.
+- Bit reinterpretation supports `__float_as_uint`, `__float_as_int`,
+  `__uint_as_float`, `__int_as_float`, `__double_as_longlong` and
+  `__longlong_as_double`. Matching input types preserve every bit.
 - Values use 32-bit `int`, `unsigned` and `float`, or 64-bit `double`, `long long` and `unsigned long long`. An `f` suffix selects binary32. Unsuffixed floating literals select binary64. Kernel pointers support one-dimensional subscripts. Static `__shared__` arrays use constant lengths and top-level `__syncthreads()` barriers.
 - Per-thread local arrays of 32-bit or 64-bit numeric elements accept a literal
   length up to 4096 bytes per array. Brace initialisers zero any remaining
@@ -76,7 +113,7 @@ headers cannot supply declarations or macros through this mode.
 Supported kernel parameters additionally include signed and unsigned `long long` scalars
 and `uint8_t*` or `uint16_t*` global pointers. Narrow loads promote to `int`.
 A local pointer may alias a compatible global pointer plus an element offset.
-Kernels can use literal `constexpr int` namespace constants, signed 64-bit
+Kernels can use `constexpr int` namespace constants, signed 64-bit
 index arithmetic, unsigned 64-bit `std::size_t`, integer shifts, bitwise AND and OR, scalar casts and `+=`,
 and `__half2float(__ushort_as_half(bits))`. Shared arrays and device helpers accept 64-bit
 integers and `double`. The device parser recognises `int64_t`, `uint64_t`,

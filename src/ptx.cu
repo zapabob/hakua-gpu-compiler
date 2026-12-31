@@ -76,38 +76,52 @@ bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, i
     using namespace gpucc_ptx;
     using Clock = std::chrono::steady_clock;
     auto start=Clock::now();
-    Buffer<Module> module(count);
-    CUDA_CHECK(cudaMemset(module.data,0,sizeof(Module)*count));
+    // Group buffers by lifetime to avoid repeated driver allocations per wave.
+    static_assert(alignof(Module)==alignof(ModuleInfo) && alignof(Job)==alignof(Module));
+    Buffer<char> index(count*(sizeof(Module)+sizeof(ModuleInfo)+MaxFunctions*sizeof(Job)));
+    auto module=reinterpret_cast<Module*>(index.data);
+    auto summaries=reinterpret_cast<ModuleInfo*>(module+count);
+    auto deviceJobs=reinterpret_cast<Job*>(summaries+count);
+    CUDA_CHECK(cudaMemset(index.data,0,count*(sizeof(Module)+sizeof(ModuleInfo))));
     if (entries.count) {
-        locate_entries<<<dim3(128,count),128>>>(ts,tus,module.data,entries);
+        locate_entries<<<dim3(128,count),128>>>(ts,tus,module,entries);
         CUDA_CHECK(cudaGetLastError());
     }
-    index_functions<<<count,entries.count ? entries.count : 1>>>(ts,tus,module.data,deviceOnly,entries,sm);
+    index_functions<<<count,entries.count ? entries.count : 128>>>(ts,tus,module,deviceOnly,entries,sm);
     CUDA_CHECK(cudaGetLastError());
-    Buffer<ModuleInfo> summaries(count);
-    Buffer<Job> deviceJobs(count*MaxFunctions);
-    CUDA_CHECK(cudaMemset(summaries.data,0,sizeof(ModuleInfo)*count));
     prepare_functions<<<dim3(entries.count?entries.count:MaxFunctions,count),128>>>(
-        ts,module.data,deviceJobs.data,summaries.data);
+        ts,module,deviceJobs,summaries);
     CUDA_CHECK(cudaGetLastError());
     std::vector<ModuleInfo> modules(count);
-    CUDA_CHECK(cudaMemcpy(modules.data(),summaries.data,sizeof(ModuleInfo)*count,cudaMemcpyDeviceToHost));
-    unsigned n=0;
+    CUDA_CHECK(cudaMemcpy(modules.data(),summaries,sizeof(ModuleInfo)*count,cudaMemcpyDeviceToHost));
+    unsigned n=0, parallel=0;
     for (const auto& m:modules) {
         if (diagnose(m.error)) return false;
         n+=m.count;
+        parallel+=m.parallelSignatures;
     }
-    Buffer<Slice> slices(n);
-    Buffer<char> text(n*SliceBytes), packed(n*SliceBytes);
-    Buffer<unsigned> cursor(1);
-    CUDA_CHECK(cudaMemset(cursor.data,0,sizeof(unsigned)));
-    CUDA_CHECK(cudaMemset(slices.data,0,n*sizeof(Slice)));
-    emit_functions<<<n,1>>>(ts,module.data,deviceJobs.data,slices.data,text.data,emitHost);
+    if (getenv("GPUCC_TRACE"))
+        fprintf(stderr,"gpucc: parallel PTX signatures=%u/%u\n",parallel,n);
+    static_assert(alignof(Slice)==alignof(unsigned));
+    size_t capacity=size_t(n)*SliceBytes;
+    Buffer<char> storage(2*capacity+n*sizeof(Slice)+sizeof(unsigned));
+    char* text=storage.data;
+    char* packed=text+capacity;
+    auto slices=reinterpret_cast<Slice*>(packed+capacity);
+    auto cursor=reinterpret_cast<unsigned*>(slices+n);
+    CUDA_CHECK(cudaMemset(slices,0,n*sizeof(Slice)+sizeof(unsigned)));
+    // Keep independent warps for sparse jobs. Dense batches have enough
+    // work to fill the SMs even when several definitions share a warp.
+    unsigned sms=unsigned(gpu_dev_info().sm_count);
+    unsigned lanes=n>=sms*32 ? 8 : 1;
+    emit_functions<<<(n+lanes-1)/lanes,lanes>>>(ts,module,deviceJobs,slices,text,cursor,n,emitHost);
     CUDA_CHECK(cudaGetLastError());
-    pack_slices<<<n,256>>>(slices.data,text.data,packed.data,cursor.data);
+    // Spread small batches across SMs without multiplying large grids.
+    unsigned stripes=std::min(16u,1u+(sms-1)/n);
+    pack_slices<<<dim3(n,stripes),256>>>(slices,text,packed);
     CUDA_CHECK(cudaGetLastError());
     std::vector<Slice> info(n);
-    CUDA_CHECK(cudaMemcpy(info.data(),slices.data,n*sizeof(Slice),cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(info.data(),slices,n*sizeof(Slice),cudaMemcpyDeviceToHost));
     size_t used=0;
     for (const auto& slice : info) {
         if (diagnose(slice.error)) return false;
@@ -115,7 +129,7 @@ bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, i
     }
     auto transfer=Clock::now();
     std::vector<char> chunk(used);
-    CUDA_CHECK(cudaMemcpy(chunk.data(),packed.data,used,cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(chunk.data(),packed,used,cudaMemcpyDeviceToHost));
     auto& bytes=output.elf_buf;
     bytes.clear();
     output.tu_size.resize(count);

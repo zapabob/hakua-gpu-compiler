@@ -5833,15 +5833,24 @@ void gpu_run_backend_arch_d(
     size_t free_bytes=0, device_bytes=0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes,&device_bytes));
     size_t budget=P.scratches.cap+free_bytes/3;
-    uint32_t scratch_cnt;
-    for (;;) {
-        const uint32_t block_workers=2*parse_lpw;
-        uint32_t jobs=total_funcs<max_parse_w*parse_lpw ? total_funcs : max_parse_w*parse_lpw;
-        scratch_cnt=((jobs+block_workers-1)/block_workers)*block_workers;
-        if (scratch_cnt<PAR_MAX_FUNCS) scratch_cnt=PAR_MAX_FUNCS;
-        if (parse_lpw==1 || size_t(scratch_cnt)*sizeof(FuncScratch)<=budget) break;
-        --parse_lpw;
+    size_t worker_limit=budget/sizeof(FuncScratch);
+    if (const char* cap=getenv("GPUCC_PARSE_MAX_WORKERS")) {
+        char* end=nullptr;
+        auto v=strtoull(cap,&end,10);
+        if (*cap && !*end && v>=PAR_MAX_FUNCS && v<worker_limit) worker_limit=size_t(v);
     }
+    if (worker_limit<PAR_MAX_FUNCS) worker_limit=PAR_MAX_FUNCS;
+    // A queue worker pulls multiple jobs. Limit complete blocks, not the
+    // lanes in every warp, when the next full grid would exceed VRAM.
+    auto parse_blocks=[&](uint32_t jobs, uint32_t lanes) {
+        const uint32_t per_block=2*lanes;
+        uint32_t blocks=jobs ? 1+(jobs-1)/per_block : 1;
+        if (blocks>(max_parse_w+1)/2) blocks=(max_parse_w+1)/2;
+        if (blocks>worker_limit/per_block) blocks=uint32_t(worker_limit/per_block);
+        return blocks;
+    };
+    uint32_t scratch_cnt=parse_blocks(total_funcs,parse_lpw)*2*parse_lpw;
+    if (scratch_cnt<PAR_MAX_FUNCS) scratch_cnt=PAR_MAX_FUNCS;
     FuncScratch* d_scratches = P.scratches.ensure<FuncScratch>(scratch_cnt);
     uint32_t* d_sm_heavy = P.sm_heavy.ensure<uint32_t>(264);
     CUDA_CHECK(cudaMemsetAsync(d_sm_heavy, 0, sizeof(uint32_t) * 264));
@@ -6019,16 +6028,13 @@ void gpu_run_backend_arch_d(
         // For split functions, dependent chunks can wait on the skeleton
         // in another warp. Keep those warps independent if they already fit.
         if (!explicit_lpw && n_par_funcs && total_w<=max_parse_w) parse_lpw=1;
-        // Limit scratch growth on cards that also host other CUDA contexts.
-        uint32_t main_blocks, need_sc;
-        for (;;) {
-            uint32_t warps=(total_w+parse_lpw-1)/parse_lpw;
-            if (warps>max_parse_w) warps=max_parse_w;
-            main_blocks=warps ? (warps+1)/2 : 1;
-            need_sc=main_blocks*2*parse_lpw;
-            if (parse_lpw==1 || size_t(need_sc)*sizeof(FuncScratch)<=budget) break;
-            --parse_lpw;
+        if (n_par_funcs) {
+            // Keep independent warps available to schedule split functions.
+            while (parse_lpw>1 && worker_limit/parse_lpw<max_parse_w &&
+                   total_w>worker_limit) --parse_lpw;
         }
+        uint32_t main_blocks=parse_blocks(total_w,parse_lpw);
+        uint32_t need_sc=main_blocks*2*parse_lpw;
         if (need_sc>scratch_cnt) d_scratches=P.scratches.ensure<FuncScratch>(need_sc);
         int parse_carveout = parse_lpw>1 ? 100 : 50;
         if (const char* cv_env = getenv("GPUCC_PARSE_CARVEOUT")) {
