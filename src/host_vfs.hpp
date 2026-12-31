@@ -523,8 +523,11 @@ struct HostVfsBuilder {
     // ============================================================
     // Fast Single-Pass AVX2 Scanner: '\r' -> ' ' AND extract #include/#define
     // ============================================================
-    static void scan_cr_and_includes_avx2(char* buf, size_t rd, std::vector<VfsIncReq>& reqs) {
+    // A false result means the literal include graph alone cannot describe
+    // all lookups. Keep collecting the edges needed by the normal loader.
+    static bool scan_cr_and_includes_avx2(char* buf, size_t rd, std::vector<VfsIncReq>& reqs) {
         reqs.clear();
+        bool literal = true;
         char* const base = buf;
         char* const end = buf + rd;
         bool seen_def = false;
@@ -534,7 +537,21 @@ struct HostVfsBuilder {
             const char* b = hp;
             while (b > base && b[-1] != '\n') {
                 char ch = b[-1];
-                if (ch != ' ' && ch != '\t' && ch != '\r') return;
+                if (ch != ' ' && ch != '\t' && ch != '\r') {
+                    // Inline issue numbers and stringification cannot start
+                    // includes. A leading block comment can hide a directive
+                    // from this scanner, so retain any possible include.
+                    const char* after=hp+1;
+                    while (after<end && (*after==' ' || *after=='\t' || *after=='\r')) ++after;
+                    const char* start=b-1;
+                    while (start>base && start[-1]!='\n') --start;
+                    while (start<hp && (*start==' ' || *start=='\t')) ++start;
+                    if (hp-start>=2 && start[0]=='/' && start[1]=='/') return;
+                    if (after<end && (*after=='i' ||
+                                      *after=='/' || *after=='\\' || *after=='\v' || *after=='\f'))
+                        literal=false;
+                    return;
+                }
                 b--;
             }
             const char* le = (const char*)memchr(hp, '\n', (size_t)(end - hp));
@@ -545,11 +562,20 @@ struct HostVfsBuilder {
             bool is_next = false;
             if (p + 12 <= le && memcmp(p, "include_next", 12) == 0 &&
                 (p + 12 == le || p[12] == ' ' || p[12] == '\t' || p[12] == '\r' || p[12] == '<' || p[12] == '"')) {
+                literal=false;
                 is_next = true; p += 12;
             } else if (p + 7 <= le && memcmp(p, "include", 7) == 0 &&
                        (p + 7 == le || p[7] == ' ' || p[7] == '\t' || p[7] == '\r' || p[7] == '<' || p[7] == '"')) {
                 p += 7;
             } else {
+                // Unknown or spliced directives, comments between tokens
+                // and indirect include probes need the full directory set.
+                std::string_view line(p, size_t(le-p));
+                auto word=line.substr(0,line.find_first_not_of("abcdefghijklmnopqrstuvwxyz"));
+                if (word!="define" && word!="undef" && word!="pragma" && word!="if" &&
+                    word!="ifdef" && word!="ifndef" && word!="else" && word!="endif" &&
+                    word!="elif" && word!="error" && word!="warning" && word!="line")
+                    literal=false;
                 if (p + 6 <= le && memcmp(p, "define", 6) == 0 && (p + 6 == le || p[6] == ' ' || p[6] == '\t' || p[6] == '\r')) {
                     // `#define pr_fmt(...)` is Linux's printk prefix macro (only affects log prefix strings;
                     // TU redefines pr_fmt at its own epoch after PCH state, NEVER changes header ABI/types!)
@@ -571,14 +597,14 @@ struct HostVfsBuilder {
                 return;
             }
             while (p < le && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
-            if (p >= le) return;
+            if (p >= le) { literal=false; return; }
             char open_ch = *p;
             char close_ch = (open_ch == '"') ? '"' : (open_ch == '<' ? '>' : 0);
-            if (!close_ch) return;
+            if (!close_ch) { literal=false; return; }
             p++;
             const char* ns = p;
             const char* ne = (const char*)memchr(p, close_ch, (size_t)(le - p));
-            if (!ne || ne == ns) return;
+            if (!ne || ne == ns) { literal=false; return; }
             reqs.push_back({open_ch == '"', is_next, (!seen_def && if_depth == 0), std::string(ns, (size_t)(ne - ns))});
         };
 
@@ -624,6 +650,25 @@ struct HostVfsBuilder {
             if (base[i] == '\r') base[i] = ' ';
             else if (base[i] == '#') handle_hash(base + i);
         }
+        if (!literal) return false;
+        const std::string_view source(base,rd);
+        // Pasting tokens in a macro body cannot create a directive. The
+        // scanner already rejects any nonliteral operand of #include.
+        // A literal feature probe followed by the corresponding include
+        // needs no additional lookup. Other probes retain full preloading.
+        for (size_t at=source.find("__has_include");at!=source.npos;
+             at=source.find("__has_include",at+13)) {
+            auto probe=source.substr(at+13);
+            if (probe.size()<4 || probe[0]!='(' || (probe[1]!='"' && probe[1]!='<')) return false;
+            const bool quoted=probe[1]=='"';
+            size_t close=probe.find(quoted?'"':'>',2);
+            if (close==probe.npos || close+1>=probe.size() || probe[close+1]!=')') return false;
+            auto rel=probe.substr(2,close-2);
+            if (std::none_of(reqs.begin(),reqs.end(),[&](const VfsIncReq& req) {
+                return !req.is_next && req.is_quoted==quoted && req.rel==rel;
+            })) return false;
+        }
+        return true;
     }
 
     static inline size_t find_interesting_in_line(const char* s, size_t pos, size_t len) {
@@ -776,7 +821,9 @@ struct HostVfsBuilder {
         }
     }
 
+    bool needs_preload = false;
     struct RawFileBuf {
+        bool literal_includes = false;
         std::string np;
         std::shared_ptr<DaemonCachedFile> cached;
         RawByteVec  data;
@@ -880,7 +927,7 @@ struct HostVfsBuilder {
         buf.data()[rd + 1] = '\0';
 
         std::vector<VfsIncReq> incs;
-        scan_cr_and_includes_avx2(buf.data(), rd, incs);
+        rf.literal_includes=scan_cr_and_includes_avx2(buf.data(), rd, incs);
 
         uint64_t g_hash = 0;
         std::string g_name;
@@ -918,6 +965,10 @@ struct HostVfsBuilder {
         auto it = path_to_id.find(rf.np);
         if (it != path_to_id.end()) return it->second;
         if (!rf.ok) { missing_paths.insert(rf.np); return -1; }
+        if (!rf.literal_includes && !needs_preload) {
+            if (getenv("GPUCC_TRACE")) fprintf(stderr,"[TRACE-VFS] preload required by %s\n",rf.np.c_str());
+            needs_preload=true;
+        }
 
         uint32_t data_off = cur_data_off;
         size_t blen = rf.bytes_len();
@@ -1758,7 +1809,7 @@ struct HostVfsBuilder {
         bool is_c11 = false,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
-        DaemonVfsCache* dcache = nullptr)
+        DaemonVfsCache* dcache = nullptr, bool literal_only = false)
     {
         daemon_cache = dcache;
         close_inc_dir_fds();
@@ -1958,11 +2009,12 @@ struct HostVfsBuilder {
             if (fid >= 0) built_force_fids.push_back(fid);
         }
 
-        std::vector<std::string> preload_list;
-        preload_list.reserve(user_inc_dirs.size() + 1);
-        for (size_t k = 0; k < user_inc_dirs.size(); k++) preload_list.push_back(inc_dirs[k]);
-        preload_list.push_back(inc_dirs[user_inc_dirs.size()]);
-        preload_project_headers(preload_list, 0, bfs);
+        if (literal_only && (needs_preload || predefs.find("__has_include")!=std::string::npos))
+            literal_only=false;
+        if (!literal_only) {
+            std::vector<std::string> preload_list(inc_dirs.begin(),inc_dirs.begin()+user_inc_dirs.size()+1);
+            preload_project_headers(preload_list, 0, bfs);
+        }
 
         while (!bfs.empty()) {
             std::vector<int32_t> level;
@@ -1972,7 +2024,13 @@ struct HostVfsBuilder {
                 bfs.pop();
             }
             process_bfs_level(level, bfs);
+            // A nested header may require the original include directory IDs.
+            // Restart before building a PCH or publishing any upload.
+            if (literal_only && needs_preload) return {};
         }
+        if (getenv("GPUCC_TRACE"))
+            fprintf(stderr,"[TRACE-VFS] headers=%s files=%zu bytes=%u\n",
+                    literal_only?"literal":"preload",files.size(),cur_data_off);
 
         close_inc_dir_fds();
 
@@ -2049,6 +2107,34 @@ struct HostVfsBuilder {
     // ============================================================
     // Phase 0B: Single-Slab Bulk H2D Upload (1 cudaMalloc + 1 cudaMemcpy!)
     // ============================================================
+    // Compare only populated regions. Alignment gaps in the packed slab are
+    // unspecified. Matching dimensions imply identical region offsets.
+    bool same_upload(const GpuVfs& old, const RawByteVec& bytes) const {
+        if (!old.d_data || !bytes.data() || bytes.size()!=upload_total_bytes ||
+            old.data_size!=raw_data_size || old.paths_size!=paths_buf.size() ||
+            old.num_files!=files.size() || old.hash_cap!=built_hash_cap ||
+            old.num_inc_dirs!=inc_dirs.size() || old.predefs_len!=predefs.size() ||
+            old.num_force_inc!=built_force_fids.size()) return false;
+        for (uint32_t i=0;i<old.num_force_inc;++i)
+            if (old.force_inc_fids[i]!=built_force_fids[i]) return false;
+        auto same=[&](size_t offset, size_t length) {
+            return memcmp(bytes.data()+offset,upload_ptr+offset,length)==0;
+        };
+        if (!same(0,raw_data_size) || !same(off_paths,paths_buf.size()) ||
+            !same(off_inc_off,inc_dirs.size()*sizeof(uint32_t)) ||
+            !same(off_inc_len,inc_dirs.size()*sizeof(uint32_t)) ||
+            !same(off_predefs,predefs.size())) return false;
+        // The ABI inserts padding before guard_hash and after file_id.
+        // The lookup table is built solely from the ordered file entries.
+        for (size_t i=0;i<files.size();++i) {
+            const size_t pos=off_files+i*sizeof(VfsFileEntry);
+            constexpr auto guard=offsetof(VfsFileEntry,guard_hash);
+            if (!same(pos,offsetof(VfsFileEntry,include_dir_id)+sizeof(int32_t)) ||
+                !same(pos+guard,sizeof(VfsFileEntry)-guard)) return false;
+        }
+        return true;
+    }
+
     void upload_to_gpu(GpuVfs& out_vfs, PersistentVfsSlab* slab = nullptr) {
         memset(&out_vfs, 0, sizeof(out_vfs));
         out_vfs.data_size    = raw_data_size;

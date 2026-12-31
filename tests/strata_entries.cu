@@ -9,11 +9,17 @@
 #include <cstring>
 #include "hy4.cuh"
 using namespace gpucc_hy4;
+#ifdef TEST_HY4_EMBED
+#include "hy4_embed.cuh"
+#endif
 #ifdef TEST_NCX
 #include "ncx.cuh"
 using namespace gpucc_ncx;
 #endif
 namespace reference {
+#ifdef TEST_HY4_EMBED
+#include "hy4_embed.reference.cuh"
+#endif
 #define __shfl_xor(value, offset) __shfl_xor_sync(0xffffffffu, value, offset, 32)
 #include "hy4.reference.cuh"
 #undef __shfl_xor
@@ -46,6 +52,58 @@ static void compare(const char* name, const T* got, const T* expected, int count
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "failed line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 #define SYNC() do { CHECK(cudaGetLastError() == cudaSuccess); CHECK(cudaDeviceSynchronize() == cudaSuccess); } while (0)
+#ifdef TEST_HY4_EMBED
+static int check_hy4_embed() {
+    constexpr int tokens=3, n=tokens*4*3072, guard=64, size=n+guard;
+    constexpr int packed=tokens*(1536+2*16);
+    uint8_t* weights;
+    int32_t* ids;
+    float *actual,*expected,*input;
+    __half *half,*ref_half;
+    uint32_t *words,*ref_words;
+    CHECK(cudaMallocManaged(&weights,2*12*262)==cudaSuccess);
+    CHECK(cudaMallocManaged(&ids,tokens*16*sizeof(int32_t))==cudaSuccess);
+    CHECK(cudaMallocManaged(&actual,size*sizeof(float))==cudaSuccess);
+    CHECK(cudaMallocManaged(&expected,size*sizeof(float))==cudaSuccess);
+    CHECK(cudaMallocManaged(&input,size*sizeof(float))==cudaSuccess);
+    CHECK(cudaMallocManaged(&half,size*sizeof(__half))==cudaSuccess);
+    CHECK(cudaMallocManaged(&ref_half,size*sizeof(__half))==cudaSuccess);
+    CHECK(cudaMallocManaged(&words,(packed+guard)*sizeof(uint32_t))==cudaSuccess);
+    CHECK(cudaMallocManaged(&ref_words,(packed+guard)*sizeof(uint32_t))==cudaSuccess);
+    for (int i=0;i<24*262;++i) weights[i]=uint8_t(i*31);
+    for (int i=0;i<24;++i) {
+        weights[i*262]=uint8_t(i);
+        weights[i*262+1]=i%2?0xbc:0x38;
+    }
+    for (int i=0;i<tokens*16;++i) ids[i]=i<tokens?(i+1)%2:-i;
+    for (int i=0;i<size;++i) {
+        actual[i]=expected[i]=123.5f;
+        input[i]=float(i%257-128)/31.0f;
+        half[i]=ref_half[i]=__float2half(-111.0f);
+    }
+    for (int i=0;i<packed+guard;++i) words[i]=ref_words[i]=0xdeadbeefu;
+    gpucc_hy4_embed::k_embed_hc<<<tokens+1,256>>>(weights,ids,actual,tokens);
+    reference::k_embed_hc<<<tokens+1,256>>>(weights,ids,expected,tokens);
+    SYNC();
+    compare("hy4 embedding",actual,expected,size);
+    gpucc_hy4_embed::k_hyb_pack<<<(packed+255)/256,256>>>(actual,ids,input,words,tokens);
+    reference::k_hyb_pack<<<(packed+255)/256,256>>>(expected,ids,input,ref_words,tokens);
+    SYNC();
+    compare("hy4 pack",words,ref_words,packed+guard);
+    gpucc_hy4_embed::k_f2h<<<n/256+1,256>>>(actual,half,n);
+    reference::k_f2h<<<n/256+1,256>>>(expected,ref_half,n);
+    SYNC();
+    compare("hy4 half",half,ref_half,size);
+    gpucc_hy4_embed::k_add_f2h<<<n/256+1,256>>>(actual,input,half,n);
+    reference::k_add_f2h<<<n/256+1,256>>>(expected,input,ref_half,n);
+    SYNC();
+    compare("hy4 sum",actual,expected,size);
+    compare("hy4 fused half",half,ref_half,size);
+    cudaFree(ref_words); cudaFree(words); cudaFree(ref_half); cudaFree(half);
+    cudaFree(input); cudaFree(expected); cudaFree(actual); cudaFree(ids); cudaFree(weights);
+    return mismatches!=0;
+}
+#endif
 int main() {
 #ifdef GPUCC_TEST_SM
     int count=0, selected=-1;
@@ -64,6 +122,9 @@ int main() {
         return 1;
     }
     CHECK(cudaSetDevice(selected)==cudaSuccess);
+#endif
+#ifdef TEST_HY4_EMBED
+    CHECK(check_hy4_embed()==0);
 #endif
     int* ids;
     float* x;

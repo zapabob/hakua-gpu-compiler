@@ -158,7 +158,9 @@ struct Cursor {
                 if (f.argc == MaxArgs) { fail("too many parameters"); return; }
                 Decl d = parameter();
                 if (!ok()) return;
-                if ((d.type>=U8 && (f.role!=Kernel || d.space==Scalar)) ||
+                // Helper call sites narrow scalar bits before the b32 register ABI.
+                bool bitsArg=f.role==Helper && d.type==U16 && d.space==Scalar;
+                if ((d.type>=U8 && !bitsArg && (f.role!=Kernel || d.space==Scalar)) ||
                     (d.type>=I64 && f.role==Launcher && d.space==Scalar))
                     fail("unsupported extended parameter type");
                 if (d.type==Dim && (f.role!=Launcher || d.space!=Scalar)) fail("expected host dim3 parameter");
@@ -181,7 +183,10 @@ struct Cursor {
 
 // Full host headers can contain hundreds of thousands of tokens. Scan
 // them in parallel, then parse only selected signatures in CLI order.
-static __global__ void locate_entries(TokenStreamSoA ts, const TuDesc* tus, Module* m, PtxEntries entries) {
+static __global__ void locate_entries(TokenStreamSoA ts, const TuDesc* tus, Module* m,
+                                      const __grid_constant__ PtxEntries common, const PtxEntries* selections) {
+    const auto& entries=selections?selections[blockIdx.y]:common;
+    if (!entries.count) return;
     m+=blockIdx.y;
     const auto& tu=tus[blockIdx.y];
     ts.total_tokens=tu.tok_start+tu.tok_count;
@@ -315,7 +320,9 @@ static __device__ bool index_flat(Cursor c, Module* m, bool deviceOnly) {
     return true;
 }
 
-static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Module* m, bool deviceOnly, PtxEntries entries, int sm) {
+static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Module* m, bool deviceOnly,
+                                       const __grid_constant__ PtxEntries common, const PtxEntries* selections, int sm) {
+    const auto& entries=selections?selections[blockIdx.x]:common;
     m+=blockIdx.x;
     const auto& tu=tus[blockIdx.x];
     ts.total_tokens=tu.tok_start+tu.tok_count;
@@ -335,17 +342,19 @@ static __global__ void index_functions(TokenStreamSoA ts, const TuDesc* tus, Mod
         __shared__ Error errors[16];
         unsigned j=threadIdx.x;
         unsigned helpers=__popc(entries.helperMask);
-        unsigned before=__popc(entries.helperMask & ((1u<<j)-1));
-        bool helper=(entries.helperMask & (1u<<j))!=0;
-        unsigned rank=helper ? before : helpers+j-before;
-        errors[rank].why[0]=0;
-        Cursor selected{ts,&errors[rank],tu.tok_start,ts.total_tokens};
-        if (!m->entryStart[j]) selected.fail("requested device entry not found");
-        else {
-            selected.pos=m->entryStart[j]-1;
-            Function& f=m->functions[rank];
-            selected.signature(f);
-            if (helper) f.forceInline=true;
+        if (j<entries.count) {
+            unsigned before=__popc(entries.helperMask & ((1u<<j)-1));
+            bool helper=(entries.helperMask & (1u<<j))!=0;
+            unsigned rank=helper ? before : helpers+j-before;
+            errors[rank].why[0]=0;
+            Cursor selected{ts,&errors[rank],tu.tok_start,ts.total_tokens};
+            if (!m->entryStart[j]) selected.fail("requested device entry not found");
+            else {
+                selected.pos=m->entryStart[j]-1;
+                Function& f=m->functions[rank];
+                selected.signature(f);
+                if (helper) f.forceInline=true;
+            }
         }
         __syncthreads();
         if (j) return;
@@ -1219,6 +1228,16 @@ struct Emitter : Cursor {
     }
     __device__ Value primary(unsigned depth) {
         if (take(TK_LPAREN)) {
+            if (fn->role!=Launcher && match("int8_t")) {
+                require(TK_RPAREN,"expected end of int8_t cast");
+                Value a=expression(9,depth+1);
+                if (floating(a.type) || a.type>=U8) { fail("expected integer for int8_t cast"); return {}; }
+                a=convert(a,Int);
+                unsigned r=fresh();
+                // Extract and sign-extend the low byte before integer promotion.
+                write("bfe.s32 "); reg(r); comma(a.reg); write(", 0, 8"); finish();
+                return {Int,r};
+            }
             if (fn->role!=Launcher && (kind()==TK_LONG || kind()==TK_INT_KW ||
                                        kind()==TK_UNSIGNED || kind()==TK_FLOAT_KW || kind()==TK_DOUBLE || word(pos,"std") || word(pos,"size_t") ||
                                        word(pos,"int64_t") || word(pos,"uint64_t") || word(pos,"int32_t") || word(pos,"uint32_t") || word(pos,"uint16_t"))) {

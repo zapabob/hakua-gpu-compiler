@@ -36,7 +36,7 @@ reject("${vote_input}" "block vote requires a 32-bit integer predicate")
 reject(ptx_bad_store.cu "const-qualified")
 reject(ptx_kernels.cu "unsupported PTX architecture" -arch=sm_999)
 reject(ptx_kernels.cu "unsupported PTX architecture" --arch=sm_999)
-reject(win64_min.c "single .cu" --ptx)
+reject(win64_min.c "PTX requires CUDA input" --ptx)
 set(input "${CMAKE_CURRENT_BINARY_DIR}/default_target.cu")
 file(WRITE "${input}" "__global__ void add(int* data) { data[threadIdx.x] = __CUDA_ARCH__; }\n")
 set(ptx "${CMAKE_CURRENT_BINARY_DIR}/default_target.ptx")
@@ -117,6 +117,25 @@ file(WRITE "${input}" "constexpr int N=128; __global__ void k(){__shared__ int a
 reject("${input}" "invalid static shared" --device-entry=k)
 file(WRITE "${input}" "constexpr int N=32; __global__ void k(){int a[N*N+1];}")
 reject("${input}" "invalid local array size" --device-only)
+file(WRITE "${input}" "__global__ void k(int* p){p[0]=(int8_t)1.0f;}")
+reject("${input}" "expected integer for int8_t cast" --device-entry=k)
+file(WRITE "${input}" "__global__ void k(uint16_t v){}")
+reject("${input}" "unsupported extended parameter type" --device-entry=k)
+# Named extraction supports device headers without treating arbitrary
+# headers as CUDA translation units.
+foreach(ext IN ITEMS cu cuh hip.h)
+  set(unit "${CMAKE_CURRENT_BINARY_DIR}/extract.${ext}")
+  file(WRITE "${unit}" "#pragma once\n__global__ void k(int* p){p[0]=(int8_t)255;}")
+  execute_process(COMMAND "${compiler}" --device-entry=k "${unit}" -o "extract.${ext}.ptx"
+                  COMMAND_ERROR_IS_FATAL ANY TIMEOUT 60)
+  file(SHA256 "extract.${ext}.ptx" hash)
+  if(ext STREQUAL "cu")
+    set(expected_hash "${hash}")
+  elseif(NOT hash STREQUAL expected_hash)
+    message(FATAL_ERROR "Named extraction changed PTX for .${ext}")
+  endif()
+endforeach()
+reject("${unit}" "PTX requires CUDA input" --device-only)
 set(unrelated "")
 foreach(i RANGE 0 64)
   string(APPEND unrelated "constexpr int unused${i}=1+2;\n")
@@ -259,6 +278,41 @@ foreach(n IN ITEMS 11 22 33)
   endif()
 endforeach()
 
+# Interleave whole files, named kernels and helpers. Compare a partial last
+# wave and a full mixed wave with independently selected reference modules.
+set(mixed)
+foreach(i RANGE 0 4)
+  if(i GREATER 0)
+    list(APPEND mixed --next-unit)
+  endif()
+  set(unit "${CMAKE_CURRENT_BINARY_DIR}/mixed_${i}.cu")
+  file(WRITE "${unit}" "__device__ int h(int x){return x+${i};}
+    __global__ void a(int* p){p[0]=h(41);}
+    __global__ void b(int* p){p[0]=${i};}")
+  if(i EQUAL 1 OR i EQUAL 4)
+    set(selection --device-only)
+  elseif(i EQUAL 2)
+    set(selection --device-entry=b)
+  else()
+    set(selection --device-entry=a --device-helper=h --device-entry=b)
+  endif()
+  list(APPEND mixed ${selection} "${unit}")
+  execute_process(COMMAND "${compiler}" --fp-strict ${selection} "${unit}" -o "ref_${i}.ptx"
+                  COMMAND_ERROR_IS_FATAL ANY TIMEOUT 60)
+endforeach()
+execute_process(COMMAND "${CMAKE_COMMAND}" -E env GPUCC_TRACE=1 --
+                "${compiler}" --fp-strict --outdir mixed_batch --batch-size 3 ${mixed}
+                RESULT_VARIABLE rc ERROR_VARIABLE trace TIMEOUT 120)
+if(NOT rc EQUAL 0 OR NOT trace MATCHES "per-unit selections=3" OR NOT trace MATCHES "per-unit selections=2")
+  message(FATAL_ERROR "Expected two mixed waves: ${rc} ${trace}")
+endif()
+foreach(i RANGE 0 4)
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "ref_${i}.ptx" "mixed_batch/mixed_${i}.ptx"
+                  COMMAND_ERROR_IS_FATAL ANY)
+endforeach()
+reject("${unit}" "one device input per unit" --next-unit)
+reject("${unit}" "requires --outdir" --device-entry=b "${unit}" --next-unit --device-only)
+
 # Failed speculation must restore the ordered parser's error and argument state.
 set(first "__global__ void first(int *p){if(threadIdx.x){p[0]=1;}}")
 file(WRITE "${input}" "${first} __global__ void first(int *q){q[0]=2;}")
@@ -314,6 +368,36 @@ foreach(mode IN ITEMS strict contract)
     endif()
   endforeach()
 endforeach()
+
+# Per-unit modes must follow the source across wave boundaries. In particular,
+# external declarations and contraction cannot leak into strict output.
+set(math_args)
+foreach(mode IN ITEMS external strict contract default)
+  set(flags)
+  if(mode STREQUAL external)
+    set(flags --external-math)
+  elseif(mode STREQUAL strict)
+    set(flags --fp-strict --fp-literals=nvcc)
+  elseif(mode STREQUAL contract)
+    set(flags --fp-contract=fast)
+  endif()
+  set(file "${CMAKE_CURRENT_BINARY_DIR}/math_${mode}.cu")
+  configure_file("${ops}" "${file}" COPYONLY)
+  if(math_args)
+    list(APPEND math_args --next-unit)
+  endif()
+  list(APPEND math_args --device-only ${flags} "${file}")
+  execute_process(COMMAND "${compiler}" --device-only ${flags} "${file}" -o "single_${mode}.ptx"
+                  COMMAND_ERROR_IS_FATAL ANY TIMEOUT 60)
+endforeach()
+execute_process(COMMAND "${compiler}" --per-unit-math --batch-size 2 --outdir math_batch ${math_args}
+                COMMAND_ERROR_IS_FATAL ANY TIMEOUT 90)
+foreach(mode IN ITEMS external strict contract default)
+  execute_process(COMMAND "${CMAKE_COMMAND}" -E compare_files "single_${mode}.ptx" "math_batch/math_${mode}.ptx"
+                  COMMAND_ERROR_IS_FATAL ANY)
+endforeach()
+reject("${file}" "requires --next-unit" --per-unit-math --device-only)
+reject("${file}" "must precede" --device-only "${file}" --next-unit --per-unit-math --device-only)
 
 # An extra nonzero digit beyond the retained prefix breaks an exact tie.
 set(midpoint "1.00000000000000011102230246251565404236316680908203125")

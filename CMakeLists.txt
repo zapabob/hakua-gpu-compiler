@@ -23,6 +23,22 @@ include(CTest)
 if(BUILD_TESTING)
   find_package(CUDAToolkit REQUIRED)
   include(tests/ptx_extract.cmake)
+  set(GPUCC_HY4_RUN "" CACHE PATH "Optional Strata src/hy4flash/run directory")
+  if(GPUCC_HY4_RUN)
+    add_custom_target(hy4_embed_check)
+    foreach(sm IN ITEMS 86 120)
+      set(embed hy4_embed_${sm})
+      gpucc_extract_test(${embed} gpucc ${sm} "${GPUCC_HY4_RUN}/hy4_kernels.hip.h"
+        "-I${GPUCC_HY4_RUN}" "-I${GPUCC_HY4_RUN}/../../../include" -DHY4_CUDA=1
+        --device-helper=fp16_bits_to_f32 --device-entry=k_embed_hc
+        --device-entry=k_hyb_pack --device-entry=k_f2h --device-entry=k_add_f2h)
+      add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${embed}.hpp" APPEND
+        DEPENDS "${GPUCC_HY4_RUN}/hy4_gpu.h")
+      target_compile_definitions(${embed} PRIVATE GPUCC_HY4_EMBED)
+      add_custom_target(${embed}_check COMMAND ${embed} ${sm} DEPENDS ${embed} VERBATIM)
+      add_dependencies(hy4_embed_check ${embed}_check)
+    endforeach()
+  endif()
   add_executable(ptx_driver tests/ptx_driver.cpp)
   target_compile_features(ptx_driver PRIVATE cxx_std_17)
   target_link_libraries(ptx_driver PRIVATE CUDA::cuda_driver)

@@ -28,6 +28,30 @@ def test_registers_do_not_shadow_nvcc_inputs() -> None:
     assert '"l"(p), "r"(n)' in body
 
 
+def test_hy4_header_job(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, check: calls.append(cmd))
+    header = Entry("hy4_embed", tmp_path / "hy4_kernels.hip.h", tmp_path / "hy4_embed.cu")
+    host = Entry("hy4", tmp_path / "hy4_main.hip.cpp", tmp_path / "hy4.cu")
+    modules = compile_entries("gpucc", tmp_path, [header, host], tmp_path)
+    command, = calls
+    cut = command.index("--next")
+    assert "--fp-strict" in command[:cut] and "--external-math" in command[cut:]
+    assert "--device-helper=fp16_bits_to_f32" in command[:cut]
+    assert "--device-helper=fp16_bits_to_f32" not in command[cut:]
+    assert command.count("-DHY4_CUDA=1") == 2
+    assert [arg for arg in command[:cut] if arg.startswith("--device-entry=")] == [
+        "--device-entry=k_embed_hc", "--device-entry=k_hyb_pack",
+        "--device-entry=k_f2h", "--device-entry=k_add_f2h",
+    ]
+    assert modules[header] != modules[host]
+    wide = MODULE.replace(".b32 arg1", ".u64 arg1").replace(
+        "ld.param.b32 %r1", "ld.param.u64 %d1")
+    assert '"l"(n)' in inline("k", "ll", "float* p, size_t n", wide)
+    with pytest.raises(ValueError, match="ABI changed"):
+        inline("k", "ll", "float* p, size_t n", MODULE)
+
+
 def test_nonfinite_preserves_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, check: calls.append(cmd))
@@ -70,6 +94,27 @@ def test_unchanged_output_retains_timestamp(tmp_path: Path) -> None:
     assert stamp == output.stat().st_mtime_ns
     update(output, "updated")
     assert output.read_text() == "updated"
+
+
+def test_per_unit_selection_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, check: calls.append(cmd))
+    jobs = [Entry(g, tmp_path / (g + "_src.cu"), tmp_path / (g + ".cu"))
+            for g in ("gdn", "elementwise", "gr", "nonfinite")]
+    compile_entries("gpucc", tmp_path, jobs, tmp_path, batch_units=True)
+    command, = calls
+    assert "--next" not in command
+    assert command.count("--per-unit-math") == 1
+    assert command.count("--next-unit") == 3
+    first = command.index("--next-unit")
+    second = command.index("--next-unit", first+1)
+    boundary = command.index("--next-unit", second+1)
+    assert "--device-only" in command[:first] and "--device-only" in command[second:boundary]
+    assert "--device-helper=softplus_dev" in command[first:second]
+    assert command[:boundary].count("--external-math") == 3
+    assert "--external-math" not in command[boundary:]
+    assert "--fp-strict" in command[boundary:]
+    assert "--device-entry=logits_nonfinite_kernel" in command[boundary:]
 
 
 def test_cuda_job_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -121,6 +166,45 @@ def test_parallel_device_modules(tmp_path: Path) -> None:
     for item in entries:
         alone = compile_entries(compiler, tmp_path, [item], tmp_path)
         assert alone[item].read_bytes() == together[item].read_bytes()
+
+
+@pytest.mark.skipif("GPUCC_TEST_COMPILER" not in os.environ, reason="needs gpucc")
+@pytest.mark.parametrize("bad", [
+    ["--fp-strict", "--external-math"],
+    ["--fp-contract=fast", "--fp-strict"],
+    ["--fp-literals=nvcc"],
+])
+def test_invalid_first_math_mode_preserves_batch(tmp_path: Path, bad: list[str]) -> None:
+    inputs = [tmp_path / f"{name}.cu" for name in ("first", "last")]
+    for source in inputs:
+        source.write_text("__global__ void k(int* x){x[0]=1;}")
+        source.with_suffix(".ptx").write_bytes(b"prior")
+    cmd = [os.environ["GPUCC_TEST_COMPILER"], "--outdir", str(tmp_path), "--per-unit-math",
+           "--device-only", *bad, str(inputs[0]), "--next-unit", "--device-only",
+           "--fp-strict", str(inputs[1])]
+    result = subprocess.run(cmd, capture_output=True, timeout=60)
+    assert result.returncode == 1 and b"requires" in result.stderr
+    for source in inputs:
+        assert source.with_suffix(".ptx").read_bytes() == b"prior"
+
+
+@pytest.mark.skipif("GPUCC_TEST_COMPILER" not in os.environ, reason="needs gpucc")
+def test_parallel_named_modules(tmp_path: Path) -> None:
+    compiler = os.environ["GPUCC_TEST_COMPILER"]
+    entries = []
+    for i, group in enumerate(("routing", "nonfinite", "split_trace")):
+        src = tmp_path / f"{group}.cu"
+        src.write_text("".join(
+            f"__global__ void {name}(int* p) {{ p[0]={i}; }}\n"
+            for name in ("k_route_count", "k_route_scan", "k_route_scatter",
+                         "logits_nonfinite_kernel", "k_route_trace")
+        ))
+        entries.append(Entry(group, src, tmp_path / f"out_{group}.cu"))
+    modules = compile_entries(compiler, tmp_path, entries, tmp_path, batch_units=True)
+    for item in entries:
+        reference = compile_entries(compiler, tmp_path, [item], tmp_path)[item]
+        assert modules[item] != reference
+        assert modules[item].read_bytes() == reference.read_bytes()
 
 
 @pytest.mark.skipif("GPUCC_TEST_COMPILER" not in os.environ, reason="needs gpucc")

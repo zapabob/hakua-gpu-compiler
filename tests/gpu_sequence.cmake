@@ -34,6 +34,24 @@ endforeach()
 run(42 ./seq1.exe)
 run(17 ./seq5.exe)
 
+if(WIN32)
+  # A matching VFS may be reused across backend modes, never across defines.
+  run(0 "${CMAKE_COMMAND}" -E env GPUCC_TRACE=1 "${compiler}"
+      ${job1} -o cache1.obj --next ${job1} -o cache2.obj
+      --next -c -DVALUE=17 seq_input.c -o cache3.obj
+      --next ${job2} -o cache4.obj --next ${job2} -o cache5.obj
+      --next ${job3} -o cache6.ptx --next ${job3} -o cache7.ptx)
+  string(REGEX MATCHALL "identical upload, reusing GPU VFS" hits "${log}")
+  list(LENGTH hits count)
+  if(NOT count EQUAL 3)
+    message(FATAL_ERROR "Expected three exact VFS hits, got ${count}: ${log}")
+  endif()
+  run(0 "${CMAKE_COMMAND}" -E compare_files cache2.obj seq1.obj)
+  run(0 "${CMAKE_COMMAND}" -E compare_files cache3.obj seq5.obj)
+  run(0 "${CMAKE_COMMAND}" -E compare_files cache5.obj seq2.obj)
+  run(0 "${CMAKE_COMMAND}" -E compare_files cache7.ptx seq3.ptx)
+endif()
+
 # Never widen the set of devices exposed by the test runner.
 run(0 "${CMAKE_COMMAND}" -E env GPUCC_DEVICE_POLICY=headroom --
       "${compiler}" ${job1} -o policy.obj --next ${job2} -o policy_cpp.obj

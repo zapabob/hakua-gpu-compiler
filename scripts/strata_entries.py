@@ -46,6 +46,12 @@ GROUPS = {
         "k_hy4_arch_probe": "l",
         "k_dfly_logp_top64": "lrlll",
     },
+    "hy4_embed": {
+        "k_embed_hc": "lllr",
+        "k_hyb_pack": "llllr",
+        "k_f2h": "lll",
+        "k_add_f2h": "llll",
+    },
     "ncx": {
         "k_bf16_to_f32_sm120": "llr",
         "k_bf16_relu2_to_f32_sm120": "llrf",
@@ -81,7 +87,7 @@ def inline(name: str, abi: str, params: str, module: str) -> str:
         label = re.search(r"\b(\w+)$", arg)
         if not label:
             raise ValueError(arg)
-        kind = "l" if "*" in arg or arg.startswith(("long long ", "unsigned long long ", "int64_t ", "uint64_t ")) else {"float": "f", "int": "r"}[arg.split()[0]]
+        kind = "l" if "*" in arg or arg.startswith(("long long ", "unsigned long long ", "int64_t ", "uint64_t ", "size_t ")) else {"float": "f", "int": "r"}[arg.split()[0]]
         ty, reg, bits = ("u64", "d", 64) if code == "l" else ("b32", "r", 32)
         if kind != code or param.strip() != f".param .{ty} arg{i}":
             raise ValueError(f"ABI changed for {name} argument {arg}")
@@ -114,24 +120,31 @@ class Entry:
     output: Path
 
 
-def compile_entries(compiler: str, include: Path, entries: list[Entry], folder: Path) -> dict[Entry, Path]:
-    """Batch whole modules with identical options and share one CUDA context."""
+def compile_entries(compiler: str, include: Path, entries: list[Entry], folder: Path,
+                    *, batch_units: bool = False) -> dict[Entry, Path]:
+    """Share a GPU wave for a common preprocessor and target, preserving per-file math."""
     batches = {}
     for entry in entries:
         group = entry.group
         sm = 120 if group == "ncx" else 86
-        maths = "--fp-strict" if group in ("routing", "split_trace", "nonfinite") else "--external-math"
-        flags = [maths, f"-arch=sm_{sm}", f"-I{include}", f"-I{entry.source.parent}"]
-        if group in ("gdn", "gr"):
-            flags.append("--device-only")
-        else:
-            flags.extend(f"--device-entry={name}" for name in GROUPS[group])
+        maths = "--fp-strict" if group in ("routing", "split_trace", "nonfinite", "hy4_embed") else "--external-math"
+        flags = [f"-arch=sm_{sm}", f"-I{include}", f"-I{entry.source.parent}"]
+        selection = (["--device-only"] if group in ("gdn", "gr") else
+                     [f"--device-entry={name}" for name in GROUPS[group]])
         if group == "elementwise":
-            flags.extend(["--device-helper=f16_from_f32", "--device-helper=bf16_from_f32",
-                          "--device-helper=softplus_dev"])
-        if group == "hy4":
+            selection.extend(["--device-helper=f16_from_f32", "--device-helper=bf16_from_f32",
+                              "--device-helper=softplus_dev"])
+        if group == "hy4_embed":
+            selection.append("--device-helper=fp16_bits_to_f32")
+        if group in ("hy4", "hy4_embed"):
             flags.append("-DHY4_CUDA=1")
-        batches.setdefault(tuple(flags), []).append(entry)
+        if batch_units:
+            selection.insert(0, maths)
+        else:
+            flags.insert(0, maths)
+            flags.extend(selection)
+            selection = []
+        batches.setdefault(tuple(flags), []).append((entry, selection))
 
     command = [compiler]
     modules = {}
@@ -139,16 +152,22 @@ def compile_entries(compiler: str, include: Path, entries: list[Entry], folder: 
         if index:
             command.append("--next")
         command.extend(options)
-        command.extend(str(item.source) for item in batch)
+        if batch_units and len(batch) > 1:
+            command.append("--per-unit-math")
+        for i, (item, selection) in enumerate(batch):
+            if i and batch_units:
+                command.append("--next-unit")
+            command.extend(selection)
+            command.append(str(item.source))
         if len(batch) == 1:
-            dest = folder / (batch[0].group + ".ptx")
-            modules[batch[0]] = dest
+            dest = folder / (item.group + ".ptx")
+            modules[item] = dest
             command.extend(["-o", str(dest)])
         else:
             dest = folder / str(index)
             dest.mkdir()
             command.extend(["--outdir", str(dest)])
-            for item in batch:
+            for item, _ in batch:
                 modules[item] = dest / (item.source.stem + ".ptx")
     if len(set(modules.values())) != len(entries):
         raise ValueError("duplicate PTX output")
@@ -164,6 +183,7 @@ def main() -> None:
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--include", type=Path, required=True)
+    parser.add_argument("--batch-units", action="store_true")
     parser.add_argument("--also", nargs=3, action="append", default=[],
                         metavar=("GROUP", "SOURCE", "OUTPUT"))
     args = parser.parse_args()
@@ -175,7 +195,7 @@ def main() -> None:
     # Validate every module before publishing any of the generated wrappers.
     outputs = {}
     with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
-        modules = compile_entries(args.compiler, args.include, entries, Path(tmp))
+        modules = compile_entries(args.compiler, args.include, entries, Path(tmp), batch_units=args.batch_units)
         for entry, path in modules.items():
             for target, text in render(entry, path.read_bytes().decode("utf8")).items():
                 if target in outputs:
@@ -202,6 +222,12 @@ def render(args: Entry, module: str) -> dict[Path, str]:
             raise ValueError(f"unsupported body in {name}")
         defs[name] = (match, end)
     originals = []
+    if args.group == "hy4_embed":
+        for const in ("HID", "NHC"):
+            originals.append(unique(rf"^constexpr int {const} = [0-9]+;", source)[0])
+        originals.append(unique(
+            r"^__device__ __forceinline__ float fp16_bits_to_f32\([^()]*\)\s*\{[^{}]*\}", source
+        )[0])
     if args.group == "elementwise":
         softplus = unique(r"^__device__ __forceinline__ float softplus_dev\([^()]*\)\s*\{[^{}]*\}", source)
         originals.append(softplus[0])
@@ -268,7 +294,7 @@ def render(args: Entry, module: str) -> dict[Path, str]:
     compiled = include + "".join(helpers) + ns + "\n".join(kernels) + "\n}\n"
     if args.group in ("gdn", "gr", "elementwise"):
         compiled = compiled.replace("gpucc_math_", f"gpucc_{args.group}_math_")
-    anchor = {"hy4": "using namespace hy4;", "ncx": "namespace ncx::sm120 {",
+    anchor = {"hy4": "using namespace hy4;", "hy4_embed": "namespace hy4 {", "ncx": "namespace ncx::sm120 {",
               "routing": "namespace {",
               "split_trace": '#include "kernels.hpp"',
               "elementwise": "namespace strata::kernels {",

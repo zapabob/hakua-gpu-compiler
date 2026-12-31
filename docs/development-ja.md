@@ -1,6 +1,6 @@
 # Hakua GPU Compiler 開発手順書
 
-2026-12-31 の基準は [v0.2.3](https://github.com/zapabob/hakua-gpu-compiler/releases/tag/v0.2.3)。GPU選択と並列数は [計測手順](benchmarks.md) を参照。Strata統合ビルドではNVCCの異常終了を切り分ける。
+2026-12-31 の基準は [v0.2.4](https://github.com/zapabob/hakua-gpu-compiler/releases/tag/v0.2.4)。GPU選択と並列数は [計測手順](benchmarks.md) を参照。Strata統合ビルドではNVCCの異常終了を切り分ける。
 
 ## 1. 作業状態を確認する
 
@@ -11,7 +11,7 @@ Set-Location C:\Dev\gpucc
 git status -sb
 git log -1 --decorate --oneline
 git remote -v
-git ls-remote origin refs/heads/main 'refs/tags/v0.2.3^{}'
+git ls-remote origin refs/heads/main 'refs/tags/v0.2.4^{}'
 Get-Process gpucc,ninja,nvcc,ctest,git,gh,strata -ErrorAction SilentlyContinue
 nvidia-smi --query-gpu=name,uuid,memory.free,utilization.gpu --format=csv
 ```
@@ -72,13 +72,13 @@ ctest --test-dir build-win -V -j1 --output-log "$out\ctest.log"
 if ($LASTEXITCODE) { throw 'regression failed' }
 ```
 
-ログでスキップと実機の実行対象を確認する。両 GPU の実行確認には両方が見える環境を使う。v0.2.2 は合計 31 試験に合格した。[公開時の記録](../_docs/2026-12-30_Hakua_v0.2.2_Codex.md) と [C++ 比較記録](../_docs/2026-12-30_CPP_Scalar_Pairs_Codex.md) にハッシュと条件がある。特定入力の一致だけでは全入力の IEEE 754 準拠、任意の STL、標準 C++ ABI、Strata 全体の GPU ネイティブビルドを保証できない。
+ログでスキップと実機の実行対象を確認する。両 GPU の実行確認には両方が見える環境を使う。v0.2.4 は CTest 31 件と Python 18 件に合格した。[検証記録](../_docs/2026-12-31_Literal_Include_Graph_Codex.md) と [C++ 比較記録](../_docs/2026-12-30_CPP_Scalar_Pairs_Codex.md) にハッシュと条件がある。特定入力の一致だけでは全入力の IEEE 754 準拠、任意の STL、標準 C++ ABI、Strata 全体の GPU ネイティブビルドを保証できない。
 
 ## 5. 次の調査と引き継ぎ
 
 1. 前回は Strata 併用時に SM 86 の C++ コンパイルが約 24.1 秒かかった。VRAM 不足との因果関係は未確認。まず src/main.cu の CUDA 初期化、スタック上限、各ホストスレッドのデバイス指定を追う。再帰パーサーの必要量が未確定なのでスタックを安易に縮小しない。
 2. 専用の子シェルで CUDA_VISIBLE_DEVICES に手順 1 の UUID を 1 個指定する。比較対象は同じ GPU、入力、フラグで揃える。別シェルで nvidia-smi の空き容量と使用率を記録する。空きが逼迫したら追加実行を見送る。
-3. v0.2.2 の展開済み実行ファイルを Get-FileHash で公開記録と照合する。次のコマンドで変更前後を比較し、引数順を逆にして再測定する。初回とウォーム時、単独と併用を区別する。
+3. v0.2.4 の展開済み実行ファイルを Get-FileHash で公開記録と照合する。次のコマンドで変更前後を比較し、引数順を逆にして再測定する。初回とウォーム時、単独と併用を区別する。
 
 ```powershell
 uv run --no-project python scripts/bench_frontend.py build-win/verify-v022/bin/gpucc.exe build-win/gpucc.exe --cpp-source tests/cpp_scalar_pairs.cpp

@@ -11,10 +11,44 @@ ctest --test-dir build-win -R ptx_ -V
 
 The test driver loads the sample PTX through the CUDA Driver API. It checks all results against CPU calculations and verifies the untouched tail of a partial grid. Execution tests skip hardware targets absent from the visible device list. Assembly tests require a toolkit with both targets.
 
+### Different kernels in each input
+
+Use `--next-unit` to give each input its own kernel and helper list within
+one parallel batch. For example, given two files with distinct stems,
+
+```powershell
+gpucc --fp-strict -arch=sm_86 --outdir out --device-only first.cu `
+  --next-unit --device-entry=pack --device-helper=convert_bits second.cu
+```
+
+This writes `out/first.ptx` and `out/second.ptx`. Give each unit exactly
+one input and specify either `--device-only` or named entries. By default
+the math mode applies to the entire batch, even if specified at the end.
+
+To isolate floating-point settings, add `--per-unit-math` before the first
+separator. Each `--next-unit` then resets `--fp-strict`, `--fp-literals=nvcc`,
+`--fp-contract=fast` and `--external-math` to their defaults. Repeat
+`--fp-strict` in every unit that requires it. For instance,
+
+```powershell
+gpucc --outdir out --per-unit-math --external-math --device-only ops.cu `
+  --next-unit --fp-strict --device-entry=verify checks.cu
+```
+
+Only the first module receives external math declarations. The compiler
+checks conflicting options in each input before starting the batch.
+Use `--next` for different targets, definitions or include paths. Host wrappers
+and single-file output via `-o` are unavailable with `--next-unit`.
+
+### Named extraction
+
 To compile just selected kernels from a mixed CUDA file use
 `gpucc --device-entry=first --device-entry=second -arch=sm_120 input.cu -o selected.ptx`.
-This implies `--device-only`, also accepts `.hip.cpp` containing CUDA code
+This implies `--device-only`, also accepts `.cuh`, `.hip.h` and `.hip.cpp` containing CUDA code
 and emits kernels in argument order. Missing and duplicate definitions fail.
+Device helpers can take scalar `uint16_t` parameters. Calls truncate to
+16 bits before passing the value in a 32-bit register. A cast of an integer
+to `int8_t` sign-extends its low byte for subsequent scalar arithmetic.
 Only the selected definitions and recognized intrinsics are compiled.
 Named extraction also indexes preceding `constexpr int` declarations
 in source files and headers. Both extraction modes fold signed 32-bit

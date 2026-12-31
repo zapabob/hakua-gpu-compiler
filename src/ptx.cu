@@ -72,24 +72,36 @@ inline CUresult dispatch(CUfunction kernel, Shape grid, Shape block, long long b
 }
 }
 
-bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, int sm, bool emitHost, bool deviceOnly, const PtxEntries& entries, CompiledObjResult& output, CompileProfile& profile) {
+bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, int sm, bool emitHost, bool deviceOnly, const PtxEntries& entries, const PtxEntries* selections, CompiledObjResult& output, CompileProfile& profile) {
     using namespace gpucc_ptx;
     using Clock = std::chrono::steady_clock;
     auto start=Clock::now();
     // Group buffers by lifetime to avoid repeated driver allocations per wave.
     static_assert(alignof(Module)==alignof(ModuleInfo) && alignof(Job)==alignof(Module));
-    Buffer<char> index(count*(sizeof(Module)+sizeof(ModuleInfo)+MaxFunctions*sizeof(Job)));
+    Buffer<char> index(count*(sizeof(Module)+sizeof(ModuleInfo)+MaxFunctions*sizeof(Job)
+                              +(selections?sizeof(PtxEntries):0)));
     auto module=reinterpret_cast<Module*>(index.data);
     auto summaries=reinterpret_cast<ModuleInfo*>(module+count);
     auto deviceJobs=reinterpret_cast<Job*>(summaries+count);
     CUDA_CHECK(cudaMemset(index.data,0,count*(sizeof(Module)+sizeof(ModuleInfo))));
-    if (entries.count) {
-        locate_entries<<<dim3(128,count),128>>>(ts,tus,module,entries);
+    PtxEntries* perUnit=nullptr;
+    unsigned slots=entries.count?entries.count:MaxFunctions;
+    if (selections) {
+        static_assert(alignof(Job)>=alignof(PtxEntries));
+        perUnit=reinterpret_cast<PtxEntries*>(deviceJobs+count*MaxFunctions);
+        CUDA_CHECK(cudaMemcpy(perUnit,selections,count*sizeof(PtxEntries),cudaMemcpyHostToDevice));
+        slots=0;
+        for (unsigned i=0;i<count;++i)
+            slots=std::max(slots,selections[i].count?selections[i].count:MaxFunctions);
+        if (getenv("GPUCC_TRACE")) fprintf(stderr,"gpucc: PTX per-unit selections=%u\n",count);
+    }
+    if (perUnit || entries.count) {
+        locate_entries<<<dim3(128,count),128>>>(ts,tus,module,entries,perUnit);
         CUDA_CHECK(cudaGetLastError());
     }
-    index_functions<<<count,entries.count ? entries.count : 128>>>(ts,tus,module,deviceOnly,entries,sm);
+    index_functions<<<count,slots==MaxFunctions?128:slots>>>(ts,tus,module,deviceOnly,entries,perUnit,sm);
     CUDA_CHECK(cudaGetLastError());
-    prepare_functions<<<dim3(entries.count?entries.count:MaxFunctions,count),128>>>(
+    prepare_functions<<<dim3(slots,count),128>>>(
         ts,module,deviceJobs,summaries);
     CUDA_CHECK(cudaGetLastError());
     std::vector<ModuleInfo> modules(count);
@@ -143,7 +155,7 @@ bool gpu_emit_ptx(const TokenStreamSoA& ts, const TuDesc* tus, unsigned count, i
         for (unsigned i=0;i<host.count;++i) usesExp64 |= info[job+i].usesExp64;
         if (usesExp64)
             header+=".extern .func (.param .b64 result) gpucc_math_exp(.param .b64 arg);\n";
-        if (entries.externalMath)
+        if ((selections?selections[tu]:entries).externalMath)
             for (const char* name:{"tanhf","logf","log1pf","fast_expf","expf","rsqrtf"})
                 header+=std::string(".extern .func (.param .b32 result) gpucc_math_")+name+"(.param .b32 arg);\n";
         if (host.dynamic) header+=".extern .shared .align "+std::to_string(host.dynamic)+" .b8 $gpucc_dynamic[];\n";

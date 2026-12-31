@@ -7,6 +7,25 @@ RMSNorm, Hy4 and NCX kernels for GPU compilation.
 The switch is per build directory. It never modifies the Strata checkout,
 compiler registration or global environment.
 
+## Run the Hy4 embedding kernel directly
+
+Use a matching Strata checkout with the original `hy4_kernels.hip.h` and
+`hy4_gpu.h`. From an existing Windows build configured with testing enabled:
+
+```powershell
+cmake -S . -B build-win -DGPUCC_HY4_RUN=C:/Dev/g246/engine/src/hy4flash/run
+cmake --build build-win --target hy4_embed_check -j1
+```
+
+Use `hy4_embed_86_check` or `hy4_embed_120_check` for one GPU.
+GPUCC extracts `k_embed_hc` and its half conversion helper directly from
+the header alongside `k_hyb_pack`, `k_f2h` and `k_add_f2h`. The tests
+check the packed layout, half rounding and the in-place sum. The CUDA
+driver runs the embedding PTX with 64 and 257 threads
+per block. The host checks four output streams, repeated token IDs, byte
+sign extension, scaling and a trailing guard region. This standalone check
+does not replace Hy4's host compilation in a unified Strata build.
+
 ## Check the nonfinite logits kernel separately
 
 From the compiler repository in VS x64 Developer PowerShell, use the
@@ -53,7 +72,7 @@ translation unit. The source checkout is untouched.
 ## Build the decoder and check the real reader
 
 Use VS 2022 x64 Developer PowerShell with CMake 3.31, Ninja and CUDA 13.5
-on PATH. Start in the repository or the extracted Windows v0.2.3 ZIP.
+on PATH. Start in the repository or the extracted Windows v0.2.4 ZIP.
 For a ZIP, skip both compiler build commands and set
 `$compiler = (Resolve-Path bin/gpucc.exe).Path.Replace('\','/')` instead.
 Keep the matching bin, include, scripts and tests directories together.
@@ -145,6 +164,24 @@ cmake --build build-win/strata-hy4 --target strata-hy4 -j2
 .\build-win\strata-hy4\strata-hy4.exe --version
 ```
 
+## Integrate the four Hy4 header kernels into the unified build
+
+Use a compiler built with direct `.hip.h` extraction support (newer than
+v0.2.3). In the unified build described below, enable both options:
+
+```powershell
+cmake -S $engine -B build-win/strata-unified -DGPUCC_STRATA_ENTRIES=ON -DGPUCC_STRATA_HY4_EMBED=ON
+cmake --build build-win/strata-unified --target gpucc_entries_86_check gpucc_entries_120_check -j1
+```
+
+The extra job compiles the original header with strict floating-point
+options. The hook mirrors the run headers in the build tree so that
+quoted includes in the generated Hy4 host source all reach the same
+replacement header. The existing launch sites retain their stream and
+grid arguments. The two checks compare the inline PTX against NVCC on
+the selected device. Build `strata` to link the engine. Set
+`GPUCC_STRATA_HY4_EMBED=OFF` to restore the original header path.
+
 ## Compile selected kernels from mixed Hy4 and NCX files
 
 Use the unified CUDA build with the real SM 120a NCX target, uv and
@@ -200,7 +237,13 @@ fixtures does not establish reproducibility for arbitrary model inputs.
   The enabled GDN, GR, elementwise, Hy4 and NCX groups share a single additional CUDA
   context. GDN and GR enter the same parallel device batch when their
   flags and include directories match. Elementwise, Hy4 and NCX use separate jobs
-  within that process. An edit to one group regenerates the enabled set.
+  within that process by default. With a compiler supporting both
+  `--next-unit` and `--per-unit-math`, set `-DGPUCC_STRATA_BATCH_UNITS=ON`
+  to combine GDN, GR, elementwise and nonfinite checks when the target
+  and preprocessor settings match. Each source keeps its own kernels,
+  helpers and math mode. The nonfinite module retains `--fp-strict`
+  even when its neighbours use `--external-math`. Leave this off with v0.2.3.
+  An edit to one group regenerates the enabled set.
   The bridge validates all wrappers before writing files and preserves
   timestamps for identical outputs to avoid redundant NVCC builds.
   A one-job Ninja pool
@@ -305,7 +348,7 @@ $env:STRATA_NATIVE_HELPERS = 'gguf-preflight'
 $env:STRATA_NATIVE_HELPER_DIR = $helper.directory
 ```
 
-For the unified engine with all seven entry groups, add the following
+For the unified engine with the original seven entry groups, add the following
 options to the configure command above, before building `strata`:
 
 ```powershell
@@ -315,7 +358,7 @@ options to the configure command above, before building `strata`:
 
 Keep `GPUCC_STRATA_ENTRIES=ON` for Hy4 and NCX. On the 0.20.1 source
 tree these seven groups produce 29 PTX entries under `gpucc-entries`.
-S2 and weighted RMSNorm have separate modules. To check the reader and
+On 0.20.2, add `-DGPUCC_STRATA_HY4_EMBED=ON` for eight groups and 33 PTX entries. Use `-DGPUCC_STRATA_BATCH_UNITS=ON` with v0.2.4 to batch compatible sources. S2 and weighted RMSNorm have separate modules. To check the reader and
 stage the helper before the full link, run
 `cmake --build build-win/dual --target gpucc_strata_check gpuir_strata_helper -j1`.
 The remaining engine sources still need the host compiler and NVCC.

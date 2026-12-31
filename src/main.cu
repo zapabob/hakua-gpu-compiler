@@ -76,6 +76,7 @@ struct CliOpts {
     int ptx_sm = 0;
     bool emit_host = false, device_only = false;
     PtxEntries entries{};
+    std::vector<PtxEntries> unit_entries;
     bool cpp = false;
     bool host_cpp = false;
     std::string cpp_std = "c++20";
@@ -141,7 +142,7 @@ static void print_usage(FILE* fp) {
         "  .cpp, .cc, .cxx        Experimental C++ subset, one translation unit (Arch D)\n"
         "  --emit-host            Emit C++17 Driver API wrappers with embedded PTX (.launch.hpp)\n"
         "  --device-helper=NAME   Inline a selected device function in named kernels\n"
-        "  --device-entry=NAME    Extract a named global kernel (repeat for multiple entries)\n"
+        "  --device-entry=NAME    Extract a kernel from .cu, .cuh, .hip.h or .hip.cpp (repeatable)\n"
         "  --external-math        Use external GPU math functions for device code\n"
         "  --fp-literals=nvcc     with --fp-strict, round decimal float via double\n"
         "  --fp-strict            PTX round-to-nearest, no contraction or approximate math\n"
@@ -173,6 +174,8 @@ static void print_usage(FILE* fp) {
 #endif
         "  --profile              Print per-stage GPU pipeline timings\n"
         "  --next                 Start another GPU object/PTX job in this process\n"
+        "  --next-unit            Separate CUDA inputs with different entry lists in one --outdir batch\n"
+        "  --per-unit-math        Reset CUDA math options at each --next-unit (place before first separator)\n"
         "  -h, --help             Show this help message\n"
         "\n"
 
@@ -197,6 +200,7 @@ static bool has_suffix(const std::string& s, const char* suf) {
 }
 
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
+    bool perUnitMath=false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
 #ifdef _WIN32
@@ -217,6 +221,25 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a=="--fp-strict") { opt.entries.strict=true; continue; }
         if (a=="--fp-contract=fast") { opt.entries.contract=true; continue; }
         if (a=="--external-math") { opt.entries.externalMath=true; continue; }
+        if (a=="--per-unit-math") {
+            if (!opt.unit_entries.empty()) {
+                fprintf(stderr,"gpucc: --per-unit-math must precede the first --next-unit\n");
+                return false;
+            }
+            perUnitMath=true;
+            continue;
+        }
+        if (a=="--next-unit") {
+            if (!opt.device_only || opt.inputs.size()!=opt.unit_entries.size()+1) {
+                fprintf(stderr,"gpucc: --next-unit requires one device input per unit\n");
+                return false;
+            }
+            opt.unit_entries.push_back(opt.entries);
+            if (perUnitMath) opt.entries={};
+            else opt.entries.count=opt.entries.helperMask=0;
+            opt.device_only=false;
+            continue;
+        }
         if (a.rfind("--device-entry=",0)==0 || a.rfind("--device-helper=",0)==0) {
             bool helper=a.rfind("--device-helper=",0)==0;
             std::string id=a.substr(helper?16:15);
@@ -302,20 +325,47 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     }
     for (const auto& input : opt.inputs)
         if (has_suffix(input, ".cu") && !opt.ptx_sm) opt.ptx_sm = 86;
-    for (const auto& input : opt.inputs)
+    if (perUnitMath && opt.unit_entries.empty()) {
+        fprintf(stderr,"gpucc: --per-unit-math requires --next-unit\n");
+        return false;
+    }
+    if (!opt.unit_entries.empty()) {
+        if (!opt.device_only || opt.inputs.size()!=opt.unit_entries.size()+1 ||
+            opt.out_dir.empty() || !opt.out_file.empty() || opt.emit_host) {
+            fprintf(stderr,"gpucc: --next-unit requires --outdir and one device input per unit\n");
+            return false;
+        }
+        opt.unit_entries.push_back(opt.entries);
+        // Global options may appear after any input, including the final one.
+        if (!perUnitMath) for (auto& unit:opt.unit_entries) {
+            unit.strict=opt.entries.strict;
+            unit.externalMath=opt.entries.externalMath;
+            unit.nvccLiterals=opt.entries.nvccLiterals;
+            unit.contract=opt.entries.contract;
+        }
+    }
+    auto named_input=[&](size_t i) {
+        return opt.unit_entries.empty()?opt.entries.count:opt.unit_entries[i].count;
+    };
+    for (size_t i=0;i<opt.inputs.size();++i) {
+        const auto& input=opt.inputs[i];
         if ((has_suffix(input,".cpp") || has_suffix(input,".cc") || has_suffix(input,".cxx")) &&
-            !(opt.entries.count && has_suffix(input,".hip.cpp"))) opt.cpp=true;
-    if (opt.entries.contract && (!opt.ptx_sm || opt.entries.strict)) {
-        fprintf(stderr,"gpucc: --fp-contract=fast requires CUDA input without --fp-strict\n");
-        return false;
+            !(named_input(i) && has_suffix(input,".hip.cpp"))) opt.cpp=true;
     }
-    if (opt.entries.nvccLiterals && !opt.entries.strict) {
-        fprintf(stderr,"gpucc: --fp-literals=nvcc requires --fp-strict\n");
-        return false;
-    }
-    if (opt.entries.strict && (!opt.ptx_sm || opt.entries.externalMath)) {
-        fprintf(stderr,"gpucc: --fp-strict requires CUDA input without --external-math\n");
-        return false;
+    for (size_t i=0;i<(perUnitMath?opt.unit_entries.size():1);++i) {
+        const auto& math=perUnitMath?opt.unit_entries[i]:opt.entries;
+        if (math.contract && (!opt.ptx_sm || math.strict)) {
+            fprintf(stderr,"gpucc: --fp-contract=fast requires CUDA input without --fp-strict\n");
+            return false;
+        }
+        if (math.nvccLiterals && !math.strict) {
+            fprintf(stderr,"gpucc: --fp-literals=nvcc requires --fp-strict\n");
+            return false;
+        }
+        if (math.strict && (!opt.ptx_sm || math.externalMath)) {
+            fprintf(stderr,"gpucc: --fp-strict requires CUDA input without --external-math\n");
+            return false;
+        }
     }
     if (opt.entries.externalMath && !opt.entries.count && !opt.device_only) {
         fprintf(stderr,"gpucc: --external-math requires --device-entry or --device-only\n");
@@ -349,11 +399,16 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         bool batch=!opt.out_dir.empty() && opt.out_file.empty() && !opt.emit_host;
         bool cudaOnly=!opt.inputs.empty();
-        for (const auto& input:opt.inputs) cudaOnly &= has_suffix(input,".cu") || (opt.entries.count && has_suffix(input,".hip.cpp"));
+        for (size_t i=0;i<opt.inputs.size();++i) {
+            const auto& input=opt.inputs[i];
+            bool named=named_input(i) && (has_suffix(input,".hip.cpp") ||
+                has_suffix(input,".hip.h") || has_suffix(input,".cuh"));
+            cudaOnly &= has_suffix(input,".cu") || named;
+        }
         if (!cudaOnly || (!batch && (opt.inputs.size()!=1 || !opt.out_dir.empty())) ||
             !opt.emit_archive.empty() || !opt.link_inputs.empty() ||
             !opt.link_flags.empty() || opt.arch != ARCH_D_IR_PIPELINE) {
-            fprintf(stderr, "gpucc: PTX requires a single .cu with optional -o, or .cu files with --outdir\n");
+            fprintf(stderr, "gpucc: PTX requires CUDA input (.cu or named extraction from .cuh, .hip.h or .hip.cpp), with --outdir for batches\n");
             return false;
         }
         opt.compile_only = true;
@@ -421,6 +476,7 @@ static int init_compiler_device() {
 }
 
 struct DaemonState {
+    RawByteVec previous_upload;
     DaemonVfsCache    vfs_cache;
     PersistentVfsSlab vfs_slab;
     DaemonVfsSnapshot vfs_snap;
@@ -438,6 +494,7 @@ struct DaemonState {
     size_t            last_big_tus = 0;
 
     void invalidate_vram_caches() {
+        previous_upload={};
         vfs_snap.invalidate();
         if (cached_pch_valid) {
             gpu_release_multi_pch(cached_pch);
@@ -632,7 +689,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     // In --daemon mode: 100%-sound Tier-1 VRAM Snapshot (mtime+size+ino+dir validated!) reuses
     // GpuVfs + Pass0 + Template + HeaderCache + Multi-PCH in VRAM in ~2ms (ZERO H2D, ZERO Pass0, ZERO PCH!)
     auto t0 = std::chrono::high_resolution_clock::now();
-    HostVfsBuilder vfs_b;
+    std::unique_ptr<HostVfsBuilder> builder;
     GpuVfs vfs{};
     MultiPchPlan pch_plan;
     bool enable_pch = (!opt.cpp && !opt.ptx_sm && opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
@@ -681,7 +738,14 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     std::vector<VfsTrackedFile> tracked_files;
     std::vector<VfsTrackedDir>  tracked_dirs;
 
-    if (daemon && daemon->vfs_snap.valid && daemon->vfs_snap.req_key == req_key &&
+    // Windows CRT timestamps have second resolution. Resolve includes afresh
+    // and validate bytes before reusing any GPU preprocessing state.
+#ifdef _WIN32
+    const bool compare_bytes = daemon != nullptr;
+#else
+    constexpr bool compare_bytes = false;
+#endif
+    if (daemon && !compare_bytes && daemon->vfs_snap.valid && daemon->vfs_snap.req_key == req_key &&
         daemon->vfs_snap.validate_disk_unchanged())
     {
         vfs_tier1_hit   = true;
@@ -697,12 +761,24 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             fflush(stderr);
         }
     } else {
-        if (daemon) daemon->vfs_snap.invalidate();
-        all_tu_fids = vfs_b.build_host(
-            opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
-            opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
-            enable_pch ? &pch_plan : nullptr, max_pchs,
-            daemon ? &daemon->vfs_cache : nullptr);
+        if (daemon && !compare_bytes) daemon->vfs_snap.invalidate();
+        auto load_inputs=[&](bool literal_only) {
+            builder=std::make_unique<HostVfsBuilder>();
+            return builder->build_host(
+                opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
+                opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
+                enable_pch ? &pch_plan : nullptr, max_pchs,
+                daemon && !compare_bytes ? &daemon->vfs_cache : nullptr,literal_only);
+        };
+#ifdef _WIN32
+        const bool literal_only=!getenv("GPUCC_PRELOAD_ALL") && !enable_pch;
+#else
+        constexpr bool literal_only=false;
+#endif
+        all_tu_fids=load_inputs(literal_only);
+        if (literal_only && all_tu_fids.empty() && builder->needs_preload)
+            all_tu_fids=load_inputs(false);
+        auto& vfs_b=*builder;
         if (all_tu_fids.empty() && !opt.inputs.empty()) {
             if (cuda_init_thr.joinable()) cuda_init_thr.join();
             if (out_dir_fd >= 0) ::close(out_dir_fd);
@@ -723,12 +799,30 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
 
         // Phase 0B: Single-Slab Bulk H2D Upload
-        if (daemon) {
+        if (daemon && !compare_bytes) {
             gpu_frontend_invalidate_pp_cache();
             have_tracking = vfs_b.collect_tracking_and_pch_sig(
                 env_key, pch_plan, tracked_files, tracked_dirs, cur_pch_sig_lo, cur_pch_sig_hi);
         }
-        vfs_b.upload_to_gpu(vfs, daemon ? &daemon->vfs_slab : nullptr);
+        if (compare_bytes) {
+            auto& snapshot=daemon->vfs_snap;
+            if (snapshot.req_key==req_key && snapshot.cached_tu_fids==all_tu_fids &&
+                vfs_b.same_upload(snapshot.cached_vfs,daemon->previous_upload)) {
+                vfs=snapshot.cached_vfs;
+                if (getenv("GPUCC_TRACE"))
+                    fprintf(stderr,"[TRACE-VFS] identical upload, reusing GPU VFS and Pass0\n");
+            } else {
+                gpu_frontend_invalidate_pp_cache();
+                daemon->previous_upload={};
+                vfs_b.upload_to_gpu(vfs,&daemon->vfs_slab);
+                snapshot.req_key=req_key;
+                snapshot.cached_tu_fids=all_tu_fids;
+                snapshot.cached_vfs=vfs;
+                daemon->previous_upload=std::move(vfs_b.local_upload_buf);
+            }
+        } else {
+            vfs_b.upload_to_gpu(vfs, daemon ? &daemon->vfs_slab : nullptr);
+        }
         if (daemon && have_tracking) {
             daemon->vfs_snap.req_key           = req_key;
             daemon->vfs_snap.tracked_files     = std::move(tracked_files);
@@ -1047,7 +1141,14 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
 
         if (opt.ptx_sm) {
-            if (!gpu_emit_ptx(ts, d_tus, w_count, opt.ptx_sm, opt.emit_host, opt.device_only, opt.entries, obj_out, wp)) {
+            std::vector<PtxEntries> selections;
+            if (!opt.unit_entries.empty()) {
+                selections.reserve(w_count);
+                for (unsigned i=0;i<w_count;++i)
+                    selections.push_back(opt.unit_entries[wave_order[w_start+i]]);
+            }
+            if (!gpu_emit_ptx(ts, d_tus, w_count, opt.ptx_sm, opt.emit_host, opt.device_only, opt.entries,
+                              selections.empty()?nullptr:selections.data(), obj_out, wp)) {
                 frontend_failed = true;
                 break;
             }
